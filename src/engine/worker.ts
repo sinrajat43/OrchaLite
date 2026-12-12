@@ -239,7 +239,7 @@ export class Worker {
         end('waiting');
         const notBefore = new Date(Date.now() + error.ms);
         const yields = (taken.yields ?? 0) + 1;
-        const waiting = await store.updateStepRun(row.id, { fence: taken.fence }, { status: 'WAITING', notBefore, resumed: true, yields });
+        const waiting = await store.updateStepRun(row.id, { fence: taken.fence }, { status: 'WAITING', waitReason: 'task_wait', notBefore, resumed: true, yields });
         if (waiting) await queue.release(claim, notBefore);
         signals.runChanged(row.runId);
         return;
@@ -249,7 +249,7 @@ export class Worker {
         // Not a failure: nothing happened yet, so it comes back when a call is allowed
         const notBefore = new Date(Date.now() + error.waitMs);
         const yields = (taken.yields ?? 0) + 1;
-        const waiting = await store.updateStepRun(row.id, { fence: taken.fence }, { status: 'WAITING', notBefore, yields });
+        const waiting = await store.updateStepRun(row.id, { fence: taken.fence }, { status: 'WAITING', waitReason: 'rate_limit', notBefore, yields });
         if (waiting) await queue.release(claim, notBefore);
         return;
       }
@@ -357,7 +357,7 @@ export class Worker {
     this.telemetry.logger({ runId: row.runId, stepId: row.stepId, task: row.task, index: row.index, attempt, workerId: this.id }).warn(`Attempt ${attempt} of ${maxAttempts} failed: ${failure.message}`);
     const notBefore = new Date(Date.now() + backoffMs(policy, attempt));
     const failures = [...(row.failures ?? []), { attempt, error: failure.message, at: new Date() }];
-    const waiting = await store.updateStepRun(row.id, { fence: row.fence }, { status: 'WAITING', notBefore, failures, resumed: false });
+    const waiting = await store.updateStepRun(row.id, { fence: row.fence }, { status: 'WAITING', waitReason: 'retry_backoff', notBefore, failures, resumed: false });
     if (!waiting) return null;
     // Only informs; the row already holds the truth, so losing this event loses nothing.
     // It goes before the release, or the next attempt could report ahead of this one

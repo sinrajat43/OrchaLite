@@ -73,6 +73,8 @@ export interface StepRun {
   reason?: string;
   /** fanOut rows: how many items ran */
   iterations?: number;
+  /** Why a WAITING row gave up its worker, so the three kinds of wait can be told apart */
+  waitReason?: 'retry_backoff' | 'rate_limit' | 'task_wait';
   /** A WAITING row is not worked on before this time */
   notBefore?: Date;
   /** The task asked to wait and that wait is over or under way */

@@ -342,6 +342,23 @@ Every run the engine accepts is recorded in MongoDB: an append-only timeline in
 | `POST /runs/:id/steps/:stepId/fail` | Ends a paused step as failed, with an optional `reason`. The run fails as usual, undoing earlier steps |
 | `GET /metrics` | Prometheus metrics: queue depth, step latency, attempts by outcome, runs, steps interrupted and steps paused |
 
+While a run is unfinished, each step in `GET /runs/:id` that is not running
+carries `waiting: { code, message, until? }`. The codes are stable; the
+messages are for people and may change. It is worked out when you ask, so it
+describes that moment and keeps no history.
+
+| Code | The step is waiting for |
+| --- | --- |
+| `dependency` | An earlier step, named in the message |
+| `scheduler` | Nothing but the scheduler's next pass |
+| `step_limit`, `workflow_limit`, `task_limit`, `run_window` | Room under a concurrency limit: the step's, the workflow's, the task's, or the run's window |
+| `no_worker` | A worker. They are all busy, or none is running; the engine cannot tell which |
+| `retry_backoff`, `rate_limit`, `task_wait` | A set time (`until`): the backoff before a retry, a connection's rate limit, or a wait the task asked for |
+| `paused` | A person |
+| `run_blocked` | Another run of the same exclusive workflow, named in the message |
+
+A `forEach` step sums up its items under the commonest reason.
+
 ### Triggers
 
 | Endpoint | Does |

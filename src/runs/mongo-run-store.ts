@@ -64,7 +64,8 @@ const RunSummarySchema = new Schema(
     steps: [StepSummarySchema],
     lastSeq: Number,
   },
-  { versionKey: false }
+  // The definition and input are kept as they were given: dropping an empty object would change a step's params
+  { versionKey: false, minimize: false }
 );
 // Run ids are ObjectId hex strings, so sorting by _id sorts by start time
 RunSummarySchema.index({ status: 1, _id: -1 });
@@ -92,6 +93,7 @@ const StepRunSchema = new Schema(
     error: String,
     reason: String,
     iterations: Number,
+    waitReason: String,
     notBefore: Date,
     resumed: Boolean,
     cancelRequested: Boolean,

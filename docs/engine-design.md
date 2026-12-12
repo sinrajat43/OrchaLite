@@ -224,6 +224,38 @@ of lifecycle events.
 `cancel` as an overlap policy is left out until a workflow needs it, because it
 is the only one that interrupts running work.
 
+## Why a step is not running
+
+"Why is this not running?" is the question an operator asks most, and the
+answer lives in the scheduler's head: a dependency, a limit, a backoff. Storing
+a reason on every pass would be a write per waiting step per tick, and it would
+be stale the moment it was written. So the reason is worked out on read.
+
+`GET /runs/:id` adds `waiting: { code, message, until }` to each step of an
+unfinished run that is not running. It reads the run's rows and one count of
+work in flight, then asks the same `Admission` object the scheduler admits rows
+with which limit, if any, blocks each pending row. Because admission and the
+explanation are one function, they cannot drift apart.
+
+| Row | Code |
+| --- | --- |
+| None yet, a dependency unfinished | `dependency` |
+| None yet, dependencies finished | `scheduler` |
+| `PENDING`, a limit is full | `step_limit`, `workflow_limit`, `task_limit` or `run_window` |
+| `PENDING`, nothing in the way | `scheduler` |
+| `QUEUED` | `no_worker` |
+| `WAITING` | `retry_backoff`, `rate_limit` or `task_wait`, from `waitReason` |
+| `PAUSED` | `paused` |
+| Any, in a `QUEUED` run | `run_blocked` |
+
+The one thing stored is `waitReason`, set by the update that already moves a
+row to `WAITING`, because the three kinds of wait look alike afterwards. A
+`forEach` step sums up its items.
+
+What this does not give: a history of past reasons, or an answer that is still
+true a moment later. `no_worker` cannot tell workers that are busy from workers
+that are gone, since the engine keeps no list of workers.
+
 ## Failure and rollback
 
 ```mermaid

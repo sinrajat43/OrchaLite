@@ -1058,6 +1058,7 @@ async function showRun(runId) {
         ...(step.retries ? [el('span', { className: 'hint', textContent: `${step.retries} ${step.retries === 1 ? 'retry' : 'retries'}` })] : []),
         ...(step.compensation ? [el('span', { className: 'hint', textContent: `undo: ${step.compensation.toLowerCase()}` })] : []),
         ...(step.pausedItems?.length ? [el('span', { className: 'hint', textContent: `${step.pausedItems.length} paused` })] : []),
+        ...(step.waiting ? [el('span', { className: 'hint', title: step.waiting.code, textContent: `waiting: ${step.waiting.code.replace(/_/g, ' ')}` })] : []),
         ...(step.outcomeUnknown ? [el('span', { className: 'hint', textContent: 'outcome unknown' })] : []),
         ...(step.final ? [el('span', { className: 'hint', textContent: 'final' })] : []),
         el('span', { className: 'out', textContent: step.status === 'SUCCEEDED'
@@ -1077,7 +1078,9 @@ async function showRun(runId) {
         body = el('div', { className: 'body' }, [el('div', { className: 'err', textContent: step.pause?.error }), el('span', { className: 'hint', textContent: 'Paused until someone reruns it or says how it ended.' })]);
       } else {
         const why = { SKIPPED: `Skipped: ${step.reason ?? 'an earlier step failed'}.`, PENDING: 'Not started.', RUNNING: 'Running, or still running when the run ended.', CANCELLED: 'Cancelled while running.' };
-        body = el('div', { className: 'body' }, el('span', { className: 'hint', textContent: why[step.status] }));
+        // An unfinished run says what each step is waiting for; that beats the generic line
+        const waitingFor = step.waiting ? `${step.waiting.message}${step.waiting.until ? ` (until ${formatTime(step.waiting.until)})` : ''}.` : null;
+        body = el('div', { className: 'body' }, el('span', { className: 'hint', textContent: waitingFor ?? why[step.status] }));
       }
       host.append(el('details', { className: 'step' }, [summary, body]));
     }

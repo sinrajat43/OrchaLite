@@ -8,6 +8,7 @@ import { IllegalTransitionError } from '../runs/run-projection';
 import { isTerminal } from '../runs/run-result';
 import { RunEventType, RunSummary } from '../runs/run.types';
 import { noTelemetry, Telemetry } from '../telemetry/telemetry';
+import { Admission } from './admission';
 import { CompiledRuns } from './compiled-runs';
 import { EngineOptions } from './engine-options';
 import { EngineSignals } from './engine-signals';
@@ -442,25 +443,9 @@ export class Scheduler {
     const pending = await store.listPending(options.runWindow);
     if (!pending.length) return;
 
-    const inFlight = await store.countInFlight();
-    const byRun = new Map<string, number>();
-    const byStep = new Map<string, number>();
-    const byTask = new Map<string, number>();
-    const byWorkflow = new Map<string, number>();
-    const add = (map: Map<string, number>, key: string, count = 1) => map.set(key, (map.get(key) ?? 0) + count);
-    const count = (row: { runId: string; stepId: string; task: string; workflow?: string }, n?: number) => {
-      add(byRun, row.runId, n);
-      add(byStep, `${row.runId}:${row.stepId}`, n);
-      add(byTask, row.task, n);
-      if (row.workflow) add(byWorkflow, row.workflow, n);
-    };
-    inFlight.forEach(group => count(group, group.count));
-
-    const fits = (row: StepRun) =>
-      (byRun.get(row.runId) ?? 0) < options.runWindow &&
-      (row.stepLimit === undefined || (byStep.get(`${row.runId}:${row.stepId}`) ?? 0) < row.stepLimit) &&
-      (options.taskLimits[row.task] === undefined || (byTask.get(row.task) ?? 0) < options.taskLimits[row.task]) &&
-      (row.workflowLimit === undefined || (byWorkflow.get(row.workflow) ?? 0) < row.workflowLimit);
+    // The same check the API uses to say why a row is still pending
+    const admission = new Admission(await store.countInFlight(), options);
+    const fits = (row: StepRun) => admission.blocker(row) === null;
 
     const queues = new Map<string, StepRun[]>();
     for (const row of pending) queues.set(row.runId, [...(queues.get(row.runId) ?? []), row]);
@@ -476,7 +461,7 @@ export class Scheduler {
         const next = rows.findIndex(fits);
         if (next < 0) continue;
         const [row] = rows.splice(next, 1);
-        count(row);
+        admission.admit(row);
         admitted.push(row);
         progressed = true;
       }

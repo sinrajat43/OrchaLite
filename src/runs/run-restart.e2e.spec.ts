@@ -48,6 +48,23 @@ describe('run history across a restart', () => {
     });
   });
 
+  it('stores a definition as it was given, empty objects included', async () => {
+    // An empty object is a value: dropped from the stored definition, a required param would go missing
+    const definition = {
+      name: 'empty-objects',
+      input: { options: { type: 'object', default: {} } },
+      steps: [{ id: 'keep', task: 'transform', params: { value: { nothing: {}, given: '{{ input.options }}' } }, dependsOn: [] as string[] }],
+    };
+
+    const { runId } = (await api.request('POST', '/workflow/run', { definition })).body;
+    const done = await until(() => api.request('GET', `/runs/${runId}/result`), result => result.body.status !== 'RUNNING', 'the run to finish');
+
+    expect(done.body).toMatchObject({ status: 'SUCCEEDED', steps: { keep: { output: { nothing: {}, given: {} } } } });
+    const stored = (await api.request('GET', `/runs/${runId}`)).body;
+    expect(stored.input).toEqual({ options: {} });
+    expect(stored.definition.steps[0].params).toEqual(definition.steps[0].params);
+  });
+
   it('applies the version check on a real database', async () => {
     const { MongoRunStore } = await import('./mongo-run-store');
     const store = new MongoRunStore();

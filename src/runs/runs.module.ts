@@ -1,4 +1,5 @@
 import { DynamicModule, Module } from '@nestjs/common';
+import { EngineModule } from '../engine/engine.module';
 import { InMemoryStepQueue } from '../engine/in-memory-step-queue';
 import { InMemoryLeaderLock, LEADER_LOCK, LeaderLock, MongoLeaderLock } from '../engine/leader-lock';
 import { InMemoryRateLimiter, MongoRateLimiter, RATE_LIMITER, RateLimiter } from '../engine/rate-limiter';
@@ -18,6 +19,8 @@ export class RunsModule {
     return {
       module: RunsModule,
       global: true,
+      // For the engine's limits, which explain why a step is waiting
+      imports: [EngineModule],
       controllers: [RunsController, DeadLettersController],
       providers: [
         { provide: RUN_STORE, useValue: store },

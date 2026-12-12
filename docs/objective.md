@@ -101,7 +101,7 @@ part by hand and understanding why those tools are designed the way they are.
 ## Where the project is today
 
 As of 2026-12-12, phases A and B are done and merged, and phase C is under way
-(C1 and C2 done). See [engine-design.md](engine-design.md) for how the
+(C1 to C3 done). See [engine-design.md](engine-design.md) for how the
 durable engine works.
 
 - Workflows are JSON definitions with declared `input`, `{{ }}` JSONata
@@ -124,6 +124,8 @@ durable engine works.
   say how it ended.
 - A workflow can be `exclusive`, so its runs do not overlap: an extra run is
   skipped or queued, per key.
+- Each step of an unfinished run says what it is waiting for: a dependency, a
+  limit, a worker, a backoff, a person or another run.
 - Cron and signed webhook triggers start runs, and run events are published
   through an outbox.
 - Logs, traces and metrics cover every attempt, and runs can be cancelled or
@@ -320,7 +322,7 @@ before horizon 2, so that horizon 2 ports a finished state machine.
     a lock.
   - Done when: two overlapping `release-watcher` runs notify once.
 
-- [ ] **C3. Why a step is not running**
+- [x] **C3. Why a step is not running** (done 2026-12-12)
   - Build: `waiting: { code, message, until }` on each unfinished step in
     `GET /runs/:id`, worked out on read by the function admission uses.
   - Teaches: making a scheduler's decisions observable without storing them.
@@ -460,3 +462,7 @@ Several of these come back in later horizons, noted on each item.
 | 2026-12-12 | The key can read `input` only, and must resolve to text, a number or a boolean of at most 200 characters | It is worked out before any step runs, and it becomes a document id |
 | 2026-12-12 | Queued runs go oldest first by run id; a `skip` run that finds the slot free takes it without checking the queue | Run ids sort by start time. The two policies only mix across versions of one workflow, where strict order matters little |
 | 2026-12-12 | A retried run of an exclusive workflow queues for its slot and is never skipped; the API refuses the retry with `409` while another run holds the slot | It has finished steps to keep. The check and the retry are not atomic, so the queue is what makes the race safe |
+| 2026-12-12 | Why a step is waiting is worked out on read, from the rows and one count of work in flight; only a `WAITING` row's reason is stored | A stored reason costs a write per waiting step per pass and is stale at once. The cost moves to the reader, and there is no history of past reasons |
+| 2026-12-12 | The limit check moved out of the scheduler into `Admission`, which both admission and `GET /runs/:id` use | One function decides and explains, so the explanation cannot say something the scheduler would not do |
+| 2026-12-12 | A `scheduler` code was added to the agreed list, for a step with nothing in its way but the next pass | Without it such a step would have no answer, or a wrong one, for as long as a pass takes |
+| 2026-12-12 | Run summaries are stored with `minimize: false` | Mongoose dropped empty objects from the stored definition, so a step with `"payload": {}` lost a required param and its run failed. Found while testing C3; in phase B since the summary held the definition |
