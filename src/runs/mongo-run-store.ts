@@ -137,7 +137,8 @@ const ACTIVE_RUN_STATUSES = ['RUNNING', 'COMPENSATING', 'CANCELLING', 'PAUSED', 
 
 const toRow = ({ _id, ...row }: any): StepRun => ({ id: _id, ...row });
 const toEvent = ({ _id, published, ...event }: any): RunEvent => event;
-const toSummary = ({ _id, ...run }: any): RunSummary => ({ id: _id, ...run });
+// With minimize off, mongoose stores a run of no stored workflow as workflow: {}; a ref without a name is no ref
+const toSummary = ({ _id, workflow, ...run }: any): RunSummary => ({ id: _id, ...run, ...(workflow?.name ? { workflow } : {}) });
 
 /**
  * RunStore on the default mongoose connection: `run_events` holds the

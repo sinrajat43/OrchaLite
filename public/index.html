@@ -194,6 +194,7 @@
   .banner.ok { background: var(--ok-bg); color: var(--ok); }
   .banner.bad { background: var(--bad-bg); color: var(--bad); }
   .banner ul { margin: 6px 0 0; padding-left: 18px; }
+  .banner a { color: inherit; }
   .step {
     border: 1px solid var(--border);
     border-radius: 8px;
@@ -263,7 +264,7 @@
   .tl-bar.RUNNING { background: var(--accent); }
   .tl-bar.PAUSED { background: var(--bad); opacity: 0.55; }
   .paused-step { border: 1px solid var(--bad); border-radius: 8px; padding: 12px; margin-bottom: 12px; }
-  .paused-step textarea { width: 100%; min-height: 84px; font: 12.5px var(--mono); margin: 6px 0; }
+  .paused-step textarea { width: 100%; height: 120px; min-height: 84px; font: 12.5px var(--mono); margin: 6px 0; }
   .paused-step .row { flex-wrap: wrap; }
   .tl-dur { color: var(--muted); font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; }
   .err { color: var(--bad); overflow-wrap: anywhere; }
@@ -1044,6 +1045,12 @@ async function showRun(runId) {
     // After an action the run moves on in the background: follow it until it ends or waits again
     const acted = async result => {
       host.replaceChildren(el('span', { className: 'hint', textContent: result.warning ?? 'Done. Following the run…' }));
+      // The run still reads as paused until the scheduler's next pass picks the action up; wait for that before following
+      for (const deadline = Date.now() + 5000; Date.now() < deadline; ) {
+        const now = await fetch(`/runs/${run.id}/result`).then(r => (r.ok ? r.json() : null)).catch(() => null);
+        if (!now || now.status !== 'PAUSED' || now.steps?.[result.stepId]?.status !== 'paused') break;
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
       await followRun(run.id, () => undefined).catch(() => undefined);
       loadHistory();
       if (selectedRunId === run.id) showRun(run.id);

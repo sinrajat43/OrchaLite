@@ -46,6 +46,10 @@ describe('run history across a restart', () => {
       input: { n: 21 },
       steps: [{ id: 'double', status: 'SUCCEEDED' }, { id: 'off', status: 'SKIPPED', reason: 'when was false' }],
     });
+    // It did not come from a stored workflow, so it names none, not an empty one
+    expect((await api.request('GET', `/runs/${runId}`)).body).not.toHaveProperty('workflow');
+    expect((await api.request('GET', `/runs/${runId}/result`)).body).not.toHaveProperty('workflow');
+    expect((await api.request('GET', '/runs?limit=50')).body.find((run: { id: string }) => run.id === runId)).not.toHaveProperty('workflow');
   });
 
   it('stores a definition as it was given, empty objects included', async () => {
