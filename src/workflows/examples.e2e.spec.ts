@@ -16,13 +16,14 @@ describe('example workflows', () => {
     { full_name: 'nestjs/tiny', stargazers_count: 10, language: 'Go', id: 3 },
   ];
 
-  const run = (definition: unknown, input: unknown) => api.request('POST', '/workflow/run', { definition, input });
+  const run = (definition: unknown, input: unknown) => api.request('POST', '/workflow/run?wait=true', { definition, input });
   const inbox = async (channel: string) =>
     (await api.request('GET', '/inbox')).body.filter((m: { channel: string }) => m.channel === channel);
 
   beforeAll(async () => {
     jest.spyOn(console, 'log').mockImplementation(() => undefined);
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 
     upstream = await startTestServer((req, res) => {
       if (req.url.startsWith('/search/repositories')) return sendJson(res, 200, { total_count: repos.length, items: repos });
@@ -46,7 +47,7 @@ describe('example workflows', () => {
 
     const { status, body } = await run(workflow, { endpoints, webhookUrl: `${api.url}/inbox/uptime` });
 
-    expect(status).toBe(201);
+    expect(status).toBe(200);
     expect(body.steps.check).toMatchObject({ status: 'succeeded', iterations: 3 });
     expect(body.steps.down.output.map((r: { url: string }) => r.url)).toEqual(endpoints.slice(1));
     expect(body.steps.alert.status).toBe('succeeded');
@@ -74,7 +75,7 @@ describe('example workflows', () => {
     const input = { repo: 'acme/app', apiUrl: upstream.url, webhookUrl: `${api.url}/inbox/releases` };
 
     const first = await run(workflow, input);
-    expect(first.status).toBe(201);
+    expect(first.status).toBe(200);
     expect(first.body.steps.notify.status).toBe('succeeded');
     expect(first.body.steps.record.output).toEqual({ created: true, modified: false });
 
@@ -100,7 +101,7 @@ describe('example workflows', () => {
 
     const { status, body } = await run(workflow, { ...input, apiUrl: upstream.url });
 
-    expect(status).toBe(201);
+    expect(status).toBe(200);
     expect(upstream.requests.find(r => r.url.startsWith('/search'))?.url).toBe(
       '/search/repositories?q=org:nestjs&sort=stars&order=desc&per_page=100'
     );
@@ -123,6 +124,17 @@ describe('example workflows', () => {
 
     expect(status).toBe(400);
     expect(body.errors).toEqual(['input.org must match pattern "^[A-Za-z0-9-]+$"']);
+  });
+
+  it('saga-rollback: retries the charge, gives up, and undoes the reservation', async () => {
+    const { workflow } = loadExample('saga-rollback');
+    const inboxUrl = `${api.url}/inbox/saga`;
+
+    const { status, body } = await run(workflow, { order: 'A-1', inboxUrl, billingUrl: `${upstream.url}/down` });
+
+    expect(status).toBe(500);
+    expect(body).toMatchObject({ status: 'COMPENSATED', stepId: 'charge' });
+    expect((await inbox('saga')).map((m: { payload: { text: string } }) => m.payload.text)).toEqual(['Released stock for A-1', 'Reserved stock for A-1']);
   });
 
   it.each(['undeclared-dependency', 'bad-params', 'cycle-example'])('%s is rejected before anything runs', async name => {

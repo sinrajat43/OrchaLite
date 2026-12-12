@@ -1,40 +1,49 @@
-import { Injectable, BadRequestException, InternalServerErrorException } from '@nestjs/common';
-import { ConnectionsService } from '../connections/connections.service';
-import { runWorkflow, RunInputError, WorkflowResults } from '../orchestrator/task-runner.util';
+import { BadRequestException, ConflictException, Inject, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
+import { createHash } from 'crypto';
+import { Response } from 'express';
+import { Types } from 'mongoose';
+import { EngineSignals } from '../engine/engine-signals';
 import { TaskRegistry } from '../orchestrator/task-registry.service';
-import { validateWorkflow, WorkflowDefinition, WorkflowDefinitionError } from '../orchestrator/workflow-definition';
-import { TaskExecutionError } from '../tasks/task.interface';
-import { RunRecorder } from '../runs/run-recorder';
-import { WorkflowRef } from '../runs/run.types';
+import { checkRun, RunInputError, validateWorkflow, WorkflowDefinition, WorkflowDefinitionError } from '../orchestrator/workflow-definition';
+import { IllegalTransitionError } from '../runs/run-projection';
+import { appendRunEvent } from '../runs/run-recorder';
+import { isTerminal, RunResult, toRunResult } from '../runs/run-result';
+import { RUN_STORE, RunStore } from '../runs/run-store';
+import { RunEventType, RunStatus, RunSummary, WorkflowRef } from '../runs/run.types';
 
 /**
  * Maps engine errors to HTTP errors
- * @param runId - Added to a failed step's error so the run can be looked up in /runs
  */
-export function toHttpError(error: unknown, runId?: string): unknown {
+export function toHttpError(error: unknown): unknown {
   if (error instanceof WorkflowDefinitionError) {
     return new BadRequestException({ message: 'Invalid workflow definition', errors: error.issues });
   }
   if (error instanceof RunInputError) {
     return new BadRequestException({ message: 'Invalid run input', errors: error.issues });
   }
-  if (error instanceof TaskExecutionError) {
-    return new InternalServerErrorException({
-      message: error.message,
-      stepId: error.taskId,
-      task: error.taskName,
-      ...(runId ? { runId } : {}),
-    });
-  }
   return error;
 }
+
+/** What accepting a run returns, before any step has run */
+export interface AcceptedRun {
+  runId: string;
+  /** RUNNING, unless a repeated request found a run that has already ended */
+  status: RunStatus;
+  workflow?: WorkflowRef;
+}
+
+// A definition can arrive as DTO class instances, which should not reach the database
+const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+
+const WAIT_POLL_MS = 25;
+const MAX_WAIT_MS = 60_000;
 
 @Injectable()
 export class WorkflowService {
   constructor(
     private readonly tasks: TaskRegistry,
-    private readonly connections: ConnectionsService,
-    private readonly runRecorder: RunRecorder
+    private readonly signals: EngineSignals,
+    @Inject(RUN_STORE) private readonly runs: RunStore
   ) {}
 
   /**
@@ -49,27 +58,122 @@ export class WorkflowService {
   }
 
   /**
-   * Runs a workflow and records it in the run history
+   * Accepts a run: checks it and records that it started. That record is the
+   * only thing the scheduler needs, so the run survives this process.
    * @param workflow - The stored version the definition came from, if any
+   * @param idempotencyKey - A repeat of the same request with this key returns the first run instead of starting another
+   * @throws BadRequestException if the definition or input is invalid; nothing is recorded
+   * @throws ConflictException if the key was already used for a different request
    */
-  async run(definition: WorkflowDefinition, input?: Record<string, unknown>, workflow?: WorkflowRef): Promise<WorkflowResults> {
-    // Records nothing until the engine accepts the definition and input
-    const run = this.runRecorder.prepare(definition, workflow);
+  async start(definition: WorkflowDefinition, runInput?: Record<string, unknown>, workflow?: WorkflowRef, idempotencyKey?: string): Promise<AcceptedRun> {
+    let input: Record<string, unknown>;
     try {
-      console.log(`Starting workflow: ${definition.name} (run ${run.runId})`);
-      const results = await runWorkflow(definition, this.tasks, {
-        input,
-        connections: this.connections,
-        runId: run.runId,
-        hooks: run.hooks,
-      });
-      await run.succeed();
-      console.log(`Completed workflow: ${definition.name} (run ${run.runId})`);
-      return results;
+      input = checkRun(definition, this.tasks, runInput);
     } catch (error) {
-      console.error('Workflow execution failed:', error);
-      await run.fail(error as Error);
-      throw toHttpError(error, run.started ? run.runId : undefined);
+      throw toHttpError(error);
     }
+
+    let runId = new Types.ObjectId().toHexString();
+    if (idempotencyKey) {
+      const fingerprint = createHash('sha256').update(JSON.stringify({ definition, input, workflow })).digest('hex');
+      const holder = await this.runs.claimRunRequest({ key: idempotencyKey, fingerprint, runId });
+      if (holder.fingerprint !== fingerprint) {
+        throw new ConflictException(`Idempotency key "${idempotencyKey}" was already used for a different request`);
+      }
+      // A repeat falls through in case the first request died between claiming the key and recording the run
+      runId = holder.runId;
+      const existing = await this.runs.getRun(runId);
+      if (existing) return { runId, status: existing.status, ...(workflow ? { workflow } : {}) };
+    }
+
+    try {
+      await appendRunEvent(this.runs, runId, 'RunStarted', { definition: plain(definition), input, workflow, execution: 'queue' });
+    } catch (error) {
+      // A concurrent repeat of this request got there first, which is the same run
+      if (!idempotencyKey || !(error instanceof IllegalTransitionError)) throw error;
+    }
+    this.signals.runChanged(runId);
+    return { runId, status: 'RUNNING', ...(workflow ? { workflow } : {}) };
+  }
+
+  /**
+   * What a run request responds with. By default that is the accepted run (202);
+   * with wait=true the request stays open until the run ends, then returns its
+   * result (200) or the failed step (500). It only reads the run's state, and a
+   * run that outlasts the wait is reported as still accepted.
+   */
+  async respond(accepted: AcceptedRun, wait: string | undefined, response: Response): Promise<AcceptedRun | RunResult> {
+    if (wait !== 'true') return accepted;
+    const result = await this.waitForResult(accepted.runId);
+    if (!result) return accepted;
+    if (result.status !== 'SUCCEEDED') {
+      throw new InternalServerErrorException({
+        message: result.error,
+        status: result.status,
+        stepId: result.failedStepId,
+        task: (await this.runs.getRun(accepted.runId))?.steps.find(step => step.id === result.failedStepId)?.task,
+        runId: result.runId,
+      });
+    }
+    response.status(200);
+    return result;
+  }
+
+  /**
+   * Asks a run to stop. It ends as CANCELLED once running steps have aborted.
+   * @throws NotFoundException if there is no such run
+   * @throws ConflictException if it has already ended
+   */
+  async cancel(runId: string): Promise<AcceptedRun> {
+    await this.requireRun(runId);
+    const summary = await this.transition(runId, 'RunCancelling', 'cancel');
+    this.signals.runChanged(runId);
+    return { runId, status: summary.status };
+  }
+
+  /**
+   * Runs a failed or cancelled run again from where it stopped: what succeeded
+   * stands, keeping its outputs, and everything else gets a new go.
+   * @throws NotFoundException if there is no such run
+   * @throws ConflictException unless it ended as FAILED or CANCELLED
+   */
+  async retry(runId: string): Promise<AcceptedRun> {
+    const run = await this.requireRun(runId);
+    if (run.status !== 'FAILED' && run.status !== 'CANCELLED') {
+      throw new ConflictException(`A ${run.status} run cannot be retried`);
+    }
+    // Rows first: if this dies before the event, the run is still ended, and retrying again works
+    await this.runs.deleteUnfinishedWork(runId);
+    const summary = await this.transition(runId, 'RunRetried', 'retry');
+    this.signals.runChanged(runId);
+    return { runId, status: summary.status };
+  }
+
+  private async requireRun(runId: string): Promise<RunSummary> {
+    const run = await this.runs.getRun(runId);
+    if (!run) throw new NotFoundException(`Run ${runId} not found`);
+    return run;
+  }
+
+  private async transition(runId: string, type: RunEventType, action: string): Promise<RunSummary> {
+    try {
+      return await appendRunEvent(this.runs, runId, type, {});
+    } catch (error) {
+      if (!(error instanceof IllegalTransitionError)) throw error;
+      const { status } = await this.requireRun(runId);
+      throw new ConflictException(`A ${status} run cannot ${action === 'cancel' ? 'be cancelled' : 'be retried'}`);
+    }
+  }
+
+  private async waitForResult(runId: string): Promise<RunResult | null> {
+    const deadline = Date.now() + MAX_WAIT_MS;
+    while (Date.now() < deadline) {
+      const run = await this.runs.getRun(runId);
+      if (run && isTerminal(run.status)) {
+        return toRunResult(run, await this.runs.getEvents(runId), await this.runs.getStepOutputs(runId));
+      }
+      await new Promise(resolve => setTimeout(resolve, WAIT_POLL_MS));
+    }
+    return null;
   }
 }

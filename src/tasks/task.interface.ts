@@ -11,6 +11,14 @@ export interface HttpConnection {
   baseUrl: string;
   headers: Record<string, string>;
   query: Record<string, string>;
+  rateLimit?: RateLimit;
+}
+
+/** How fast steps may use a connection, across every run and worker */
+export interface RateLimit {
+  perSecond: number;
+  /** Calls allowed at once after an idle spell; 1 by default */
+  burst?: number;
 }
 
 export interface ConnectionLookup {
@@ -25,16 +33,18 @@ export interface ConnectionLookup {
 export interface TaskContext<TParams = unknown> {
   /** Params from the step definition, with every {{ ... }} expression resolved */
   params: TParams;
-  /** Aborted on timeout or cancellation */
+  /** Aborted on timeout, or when the worker loses its lease on this step */
   signal: AbortSignal;
   /** 1-based attempt number */
   attempt: number;
-  /** Stable per run + step, so a retried side effect can be deduplicated */
+  /** Stable per run + step (+ forEach item) across retries and redeliveries, so a repeated side effect can be deduplicated */
   idempotencyKey: string;
   /** Tagged with the run id and step id */
   logger: TaskLogger;
   /** Named credentials; definitions refer to them by name and never hold secrets */
   connections: ConnectionLookup;
+  /** True when this execution follows a SuspendTask, once the wait is over */
+  resumed?: boolean;
 }
 
 /**
@@ -63,6 +73,29 @@ export interface Task<TParams = any, TOutput = any> {
    * @throws Error if the task fails; the engine wraps it in TaskExecutionError
    */
   execute(ctx: TaskContext<TParams>): Promise<TOutput>;
+}
+
+/**
+ * Thrown by a task for a failure that trying again cannot fix, such as a
+ * rejected request. Any other error is retried if the step has a retry policy.
+ */
+export class TerminalTaskError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TerminalTaskError';
+  }
+}
+
+/**
+ * Thrown by a task that wants to wait. The worker frees its slot and the job is
+ * delivered again after the wait, with ctx.resumed set. The wait is a timestamp
+ * in the database, so it survives restarts and holds nothing in memory.
+ */
+export class SuspendTask extends Error {
+  constructor(public readonly ms: number) {
+    super(`Suspended for ${ms} ms`);
+    this.name = 'SuspendTask';
+  }
 }
 
 /**

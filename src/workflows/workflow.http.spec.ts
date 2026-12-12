@@ -4,6 +4,7 @@ import { NestExpressApplication } from '@nestjs/platform-express';
 import { Type } from '@sinclair/typebox';
 import { configureApp } from '../app.setup';
 import { closeApp } from '../testing/http-server';
+import { until } from '../testing/wait';
 import { Task, TaskContext } from '../tasks/task.interface';
 import { TaskHandler } from '../tasks/task-handler.decorator';
 import { WorkflowModule } from './workflow.module';
@@ -44,11 +45,19 @@ class BoomTask extends TestTask {
   }
 }
 
+@TaskHandler({ name: 'slow', version: 1 })
+class SlowTask extends TestTask {
+  static gate: Promise<string>;
+  async execute() {
+    return SlowTask.gate;
+  }
+}
+
 // Tasks registered outside the engine's modules, the way any new task would be.
 // WorkflowModule alone, plus these, with run history in memory, so no MongoDB connection is needed.
 @Module({
-  imports: [RunsModule.forRoot(new InMemoryRunStore()), WorkflowModule],
-  providers: [OneTask, DoubleTask, NothingTask, BoomTask],
+  imports: [RunsModule.inMemory(new InMemoryRunStore()), WorkflowModule],
+  providers: [OneTask, DoubleTask, NothingTask, BoomTask, SlowTask],
 })
 class TestAppModule {}
 
@@ -57,7 +66,7 @@ describe('HTTP API', () => {
   let baseUrl: string;
 
   const post = (definition: unknown, input?: unknown) =>
-    fetch(`${baseUrl}/workflow/run`, {
+    fetch(`${baseUrl}/workflow/run?wait=true`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ definition, input }),
@@ -66,6 +75,7 @@ describe('HTTP API', () => {
   beforeAll(async () => {
     jest.spyOn(console, 'log').mockImplementation(() => undefined);
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 
     app = await NestFactory.create<NestExpressApplication>(TestAppModule, { logger: false });
     configureApp(app);
@@ -93,7 +103,7 @@ describe('HTTP API', () => {
     const tasks = await response.json();
     expect(tasks.map((t: { name: string }) => t.name)).toEqual([
       'boom', 'delay', 'double', 'filter', 'http.request', 'mongo.findOne', 'mongo.insert', 'mongo.upsert', 'nothing',
-      'notify.webhook', 'one', 'transform',
+      'notify.webhook', 'one', 'slow', 'transform',
     ]);
     const http = tasks.find((t: { name: string }) => t.name === 'http.request');
     expect(http).toMatchObject({ version: 1, description: expect.any(String) });
@@ -116,7 +126,7 @@ describe('HTTP API', () => {
       { times: 5 }
     );
 
-    expect(response.status).toBe(201);
+    expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.runId).toEqual(expect.any(String));
     expect(body.steps).toEqual({
@@ -124,6 +134,28 @@ describe('HTTP API', () => {
       b: { status: 'succeeded', output: 10 },
       c: { status: 'succeeded' },
     });
+  });
+
+  it('accepts a run with 202 and a run id before its steps finish, and the result can be polled', async () => {
+    let finish: (value: string) => void;
+    SlowTask.gate = new Promise(resolve => (finish = resolve));
+
+    const response = await fetch(`${baseUrl}/workflow/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ definition: { name: 'async', steps: [{ id: 'slow', task: 'slow', dependsOn: [] }] } }),
+    });
+
+    expect(response.status).toBe(202);
+    const accepted = await response.json();
+    expect(accepted).toEqual({ runId: expect.stringMatching(/^[0-9a-f]{24}$/), status: 'RUNNING' });
+
+    const during = await (await fetch(`${baseUrl}/runs/${accepted.runId}/result`)).json();
+    expect(during.status).toBe('RUNNING');
+
+    finish('done');
+    const result = await until(() => fetch(`${baseUrl}/runs/${accepted.runId}/result`).then(r => r.json()), body => body.status !== 'RUNNING', 'the run to finish');
+    expect(result).toEqual({ runId: accepted.runId, status: 'SUCCEEDED', steps: { slow: { status: 'succeeded', output: 'done' } } });
   });
 
   it('rejects run input that does not match the declared input', async () => {
@@ -259,10 +291,12 @@ describe('HTTP API', () => {
       expect(Date.parse(run.body.steps[0].startedAt)).not.toBeNaN();
 
       const events = await getJson(`/runs/${runId}/events`);
-      expect(events.body.map((e: any) => e.type)).toEqual([
-        'RunStarted', 'StepStarted', 'StepSucceeded', 'StepStarted', 'StepSucceeded', 'StepStarted', 'StepSkipped', 'RunSucceeded',
-      ]);
-      expect(events.body[4].data).toEqual({ stepId: 'b', output: 4 });
+      const timeline = events.body.map((e: any) => [e.type, e.data.stepId].filter(Boolean).join(' '));
+      expect(timeline.slice(0, 3)).toEqual(['RunStarted', 'StepStarted a', 'StepSucceeded a']);
+      expect(timeline.slice(3, 7).sort()).toEqual(['StepSkipped off', 'StepStarted b', 'StepStarted off', 'StepSucceeded b']);
+      expect(timeline.indexOf('StepStarted b')).toBeLessThan(timeline.indexOf('StepSucceeded b'));
+      expect(timeline[7]).toBe('RunSucceeded');
+      expect(events.body.find((e: any) => e.type === 'StepSucceeded' && e.data.stepId === 'b').data).toEqual({ stepId: 'b', output: 4 });
     });
 
     it('records a failed run with the failed and skipped steps', async () => {

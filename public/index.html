@@ -165,6 +165,7 @@
   .node rect { fill: var(--node); stroke: var(--border); stroke-width: 1.5; }
   .node .id { font-weight: 600; fill: var(--text); font-size: 13px; }
   .node .task { fill: var(--muted); font: 11.5px var(--mono); }
+  .node.running rect { stroke: var(--accent); }
   .node.done rect { stroke: var(--ok); fill: var(--ok-bg); }
   .node.failed rect { stroke: var(--bad); fill: var(--bad-bg); }
   .node.invalid rect { stroke: var(--bad); stroke-dasharray: 5 4; }
@@ -249,7 +250,8 @@
   }
   .run-badge.SUCCEEDED { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
   .run-badge.FAILED { background: var(--bad-bg); color: var(--bad); border-color: transparent; }
-  .run-badge.RUNNING { color: var(--accent); border-color: var(--accent); }
+  .run-badge.RUNNING, .run-badge.COMPENSATING, .run-badge.CANCELLING { color: var(--accent); border-color: var(--accent); }
+  .run-badge.DEAD_LETTERED, .run-badge.COMPENSATION_FAILED { background: var(--bad-bg); color: var(--bad); border-color: transparent; }
   .banner.neutral { background: var(--code-bg); color: var(--text); }
   .timeline { display: grid; gap: 6px; margin: 4px 0 12px; }
   .tl-row { display: grid; grid-template-columns: minmax(80px, 140px) minmax(0, 1fr) 64px; gap: 10px; align-items: center; }
@@ -401,6 +403,11 @@
             <option>SUCCEEDED</option>
             <option>FAILED</option>
             <option>RUNNING</option>
+            <option>COMPENSATING</option>
+            <option>COMPENSATED</option>
+            <option>COMPENSATION_FAILED</option>
+            <option>CANCELLING</option>
+            <option>CANCELLED</option>
             <option>ABANDONED</option>
           </select>
           <button id="historyRefresh" type="button">Refresh</button>
@@ -747,7 +754,7 @@ async function run(storedName) {
   button.textContent = 'Running…';
   stepStatus = {};
   refresh();
-  $('results').replaceChildren(el('span', { className: 'hint', textContent: 'Running… results appear when every step has finished.' }));
+  $('results').replaceChildren(el('span', { className: 'hint', textContent: 'Running… the graph shows each step as it progresses; results appear when the run ends.' }));
 
   const started = performance.now();
   selectedRunId = null;
@@ -764,16 +771,26 @@ async function run(storedName) {
           body: JSON.stringify({ definition: parsed.workflow, input: parsed.input }),
         });
     const text = await response.text();
-    const body = text ? JSON.parse(text) : {};
-    const ms = performance.now() - started;
-    selectedRunId = body.runId ?? null;
+    const accepted = text ? JSON.parse(text) : {};
+    selectedRunId = accepted.runId ?? null;
 
-    if (response.ok) {
-      for (const step of parsed.steps) stepStatus[step.id] = body.steps[step.id]?.status === 'skipped' ? 'skipped' : 'done';
-      renderSuccess(parsed.steps, body, ms);
+    if (!response.ok) {
+      renderFailure(response.status, accepted, performance.now() - started);
+      return;
+    }
+    // The run is accepted and happens in the background; follow it until it ends
+    loadHistory();
+    const result = await followRun(accepted.runId, progress => {
+      for (const [id, step] of Object.entries(progress.steps)) stepStatus[id] = STEP_STATE[step.status];
+      refresh();
+    });
+    const ms = performance.now() - started;
+    for (const [id, step] of Object.entries(result.steps)) stepStatus[id] = STEP_STATE[step.status];
+    if (result.status === 'SUCCEEDED') {
+      renderSuccess(parsed.steps, { ...result, workflow: accepted.workflow }, ms);
     } else {
-      if (body.stepId) stepStatus[body.stepId] = 'failed';
-      renderFailure(response.status, body, ms);
+      const task = parsed.steps.find(step => step.id === result.failedStepId)?.task;
+      renderFailure(500, { message: result.error ?? `Run ended as ${result.status}`, stepId: result.failedStepId, task, runId: result.runId }, ms);
     }
   } catch (error) {
     renderFailure(0, { message: `Could not reach the server: ${error.message}` }, performance.now() - started);
@@ -783,6 +800,21 @@ async function run(storedName) {
     refresh();
     loadInbox();
     loadHistory();
+  }
+}
+
+const STEP_STATE = { pending: undefined, running: 'running', succeeded: 'done', failed: 'failed', dead_lettered: 'failed', skipped: 'skipped', cancelled: 'skipped' };
+const RUN_ACTIVE = ['RUNNING', 'COMPENSATING', 'CANCELLING'];
+
+/** Polls a run until it ends, reporting its progress; returns the final result */
+async function followRun(runId, onProgress) {
+  for (;;) {
+    const response = await fetch(`/runs/${runId}/result`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const result = await response.json();
+    if (!RUN_ACTIVE.includes(result.status)) return result;
+    onProgress(result);
+    await new Promise(resolve => setTimeout(resolve, 300));
   }
 }
 
@@ -899,7 +931,7 @@ async function showRun(runId) {
       if (event.type === 'StepSucceeded') outputs[event.data.stepId] = event.data.output;
     }
 
-    const kind = run.status === 'SUCCEEDED' ? 'ok' : run.status === 'FAILED' ? 'bad' : 'neutral';
+    const kind = run.status === 'SUCCEEDED' ? 'ok' : ['FAILED', 'COMPENSATION_FAILED'].includes(run.status) ? 'bad' : 'neutral';
     const headline = `${run.name}: ${run.status.toLowerCase()}` +
       (run.durationMs != null ? ` in ${formatMs(run.durationMs)}` : '') +
       ` · started ${formatTime(run.startedAt)}`;
@@ -909,8 +941,20 @@ async function showRun(runId) {
     const load = el('button', { type: 'button', textContent: 'Load into editor' });
     load.addEventListener('click', () => loadIntoEditor(run));
     const where = run.workflow ? ` · stored workflow ${run.workflow.name} v${run.workflow.version}` : ' · ad-hoc run';
+    const runAction = (label, path) => {
+      const button = el('button', { type: 'button', textContent: label });
+      button.addEventListener('click', async () => {
+        button.disabled = true;
+        await fetch(`/runs/${run.id}/${path}`, { method: 'POST' });
+        loadHistory();
+        showRun(run.id);
+      });
+      return button;
+    };
     const actions = el('div', { className: 'row', style: 'margin-bottom: 12px' }, [
       load,
+      ...(run.status === 'RUNNING' ? [runAction('Cancel run', 'cancel')] : []),
+      ...(['FAILED', 'CANCELLED'].includes(run.status) ? [runAction('Retry from failed step', 'retry')] : []),
       el('span', { className: 'hint', textContent: `Run ${run.id}${where} · ${events.length} events` }),
     ]);
     const inputBlock = run.input && Object.keys(run.input).length
@@ -924,6 +968,8 @@ async function showRun(runId) {
         el('b', { textContent: step.id }),
         el('code', { textContent: step.task }),
         badge(step.status),
+        ...(step.retries ? [el('span', { className: 'hint', textContent: `${step.retries} ${step.retries === 1 ? 'retry' : 'retries'}` })] : []),
+        ...(step.compensation ? [el('span', { className: 'hint', textContent: `undo: ${step.compensation.toLowerCase()}` })] : []),
         el('span', { className: 'out', textContent: step.status === 'SUCCEEDED'
           ? (step.iterations !== undefined ? `ran for ${step.iterations} item${step.iterations === 1 ? '' : 's'}` : describe(outputs[step.id]))
           : '' }),
@@ -934,10 +980,10 @@ async function showRun(runId) {
         if (outputs[step.id]?.truncated) {
           body.prepend(el('p', { className: 'hint', textContent: `Output was ${outputs[step.id].sizeBytes.toLocaleString()} bytes, so only a preview was stored.` }));
         }
-      } else if (step.status === 'FAILED') {
+      } else if (step.status === 'FAILED' || step.status === 'DEAD_LETTERED') {
         body = el('div', { className: 'body' }, el('div', { className: 'err', textContent: step.error }));
       } else {
-        const why = { SKIPPED: `Skipped: ${step.reason ?? 'an earlier step failed'}.`, PENDING: 'Never started.', RUNNING: 'Was still running when the run ended.' };
+        const why = { SKIPPED: `Skipped: ${step.reason ?? 'an earlier step failed'}.`, PENDING: 'Not started.', RUNNING: 'Running, or still running when the run ended.', CANCELLED: 'Cancelled while running.' };
         body = el('div', { className: 'body' }, el('span', { className: 'hint', textContent: why[step.status] }));
       }
       host.append(el('details', { className: 'step' }, [summary, body]));

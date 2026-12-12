@@ -1,17 +1,28 @@
-export const RUN_STATUSES = ['RUNNING', 'SUCCEEDED', 'FAILED', 'ABANDONED'] as const;
+export const RUN_STATUSES = ['RUNNING', 'SUCCEEDED', 'FAILED', 'ABANDONED', 'COMPENSATING', 'COMPENSATED', 'COMPENSATION_FAILED', 'CANCELLING', 'CANCELLED'] as const;
 export type RunStatus = typeof RUN_STATUSES[number];
 
-export type StepStatus = 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'SKIPPED';
+export type StepStatus = 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'DEAD_LETTERED' | 'SKIPPED' | 'CANCELLED';
 
 export type RunEventType =
   | 'RunStarted'
   | 'StepStarted'
+  | 'StepRetryScheduled'
   | 'StepSucceeded'
   | 'StepFailed'
   | 'StepSkipped'
   | 'RunSucceeded'
   | 'RunFailed'
-  | 'RunAbandoned';
+  | 'RunAbandoned'
+  | 'RunCompensating'
+  | 'CompensationStarted'
+  | 'CompensationSucceeded'
+  | 'CompensationFailed'
+  | 'RunCompensated'
+  | 'RunCompensationFailed'
+  | 'RunCancelling'
+  | 'StepCancelled'
+  | 'RunCancelled'
+  | 'RunRetried';
 
 /**
  * One immutable entry in a run's timeline. Events are the source of truth;
@@ -38,6 +49,11 @@ export interface StepSummary {
   reason?: string;
   /** forEach steps: how many items ran */
   iterations?: number;
+  /** Failed attempts that were retried, across all items */
+  retries?: number;
+  /** Set once undoing this step has started */
+  compensation?: 'RUNNING' | 'SUCCEEDED' | 'FAILED';
+  compensationError?: string;
 }
 
 /** The stored workflow version a run came from */
@@ -58,11 +74,13 @@ export interface RunSummary {
   endedAt?: Date;
   durationMs?: number;
   /** Snapshot of the workflow as it ran */
-  definition: { name: string; input?: Record<string, unknown>; steps: any[] };
+  definition: { name: string; input?: Record<string, unknown>; concurrency?: number; steps: any[] };
   /** Run input, with defaults filled in */
   input?: Record<string, unknown>;
   /** Set when the run came from a stored workflow */
   workflow?: WorkflowRef;
+  /** Set on runs driven by the scheduler and workers; older runs have no step rows */
+  execution?: 'queue';
   failedStepId?: string;
   error?: string;
   steps: StepSummary[];

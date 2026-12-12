@@ -5,7 +5,7 @@ when starting a stage, tick items off as they land, and record decisions in the
 log at the bottom. Diagrams of the current and target architecture are in
 [architecture.md](architecture.md).
 
-Last updated: 2026-10-25 (end of phase A)
+Last updated: 2026-10-31 (end of phase B)
 
 The doc works at two levels:
 
@@ -100,7 +100,8 @@ part by hand and understanding why those tools are designed the way they are.
 
 ## Where the project is today
 
-As of 2026-10-25, phase A (generality) is done; 113 Jest tests pass.
+As of 2026-10-31, phases A and B are done, so horizon 1 is complete. See [engine-design.md](engine-design.md) for how the
+durable engine works.
 
 - Workflows are JSON definitions with declared `input`, `{{ }}` JSONata
   expressions over input and upstream outputs, and `when` and `forEach` on
@@ -108,33 +109,29 @@ As of 2026-10-25, phase A (generality) is done; 113 Jest tests pass.
   expressions and what they reference, input schema, params schemas.
 - Tasks are `@TaskHandler` classes found through Nest's `DiscoveryService`,
   each with TypeBox (JSON Schema) params and output, listed at `GET /tasks`.
-  The built-ins are generic: `http.request`, `transform`, `filter`,
-  `mongo.insert`, `mongo.findOne`, `mongo.upsert`, `notify.webhook`, `delay`.
 - Definitions can be stored as immutable versions (`/workflows`) and run by
   name. Credentials live in encrypted connections (`/connections`).
-- The web UI edits, graphs, runs and stores workflows, manages connections,
-  and shows a local webhook inbox. Its examples include the uptime alert and
-  release watcher use cases, which an end-to-end test runs.
-- Every accepted run is recorded as it happens (a first slice of B1): an
-  append-only `run_events` timeline plus a `workflow_runs` summary rebuilt from
-  it, with the input and the stored version that ran. `GET /runs` lists and
-  filters them, and the UI has a run history panel with a step timeline. Runs
-  left `RUNNING` by a dead process are marked `ABANDONED` on restart.
-- A canvas builder (`/builder.html`) edits stored workflows as plans: drag and
-  connect steps, params forms from task schemas, run-input declarations and a
-  checked run form, versions, upload and download.
+- A run request returns `202`. The API records the run, a leader-elected
+  scheduler decides what is ready, and workers claim steps under a lease. Each
+  part can be its own process (`ORCHALITE_ROLES`), and killing any of them loses
+  no work.
+- Steps can retry with backoff, time out, wait durably, run in parallel under
+  limits, and undo earlier steps when a later one fails. Side effects are made
+  safe to repeat with idempotency keys.
+- Cron and signed webhook triggers start runs, and run events are published
+  through an outbox.
+- Logs, traces and metrics cover every attempt, and runs can be cancelled or
+  retried from where they failed.
+- The web UI edits, graphs, runs and stores workflows, follows runs live, and
+  shows their history; a canvas builder (`/builder.html`) edits stored plans.
 
-Still true, and the subject of phase B:
+Known limits, none blocking horizon 1:
 
-- A run happens inside the HTTP request, one step (and one `forEach` item) at
-  a time. History is recorded, but a run cut short by a crash or client
-  timeout is only marked `ABANDONED`, never resumed.
-- The first failing step aborts the run with a 500, and the outputs of steps
-  that already succeeded are dropped.
-- No retries or timeouts: `signal` is never aborted and `attempt` is always 1.
-- `delay` holds the request open and is capped at 60 seconds.
-
-In short: a general, declarative workflow engine that is not yet durable.
+- Triggers have an API only; neither UI page manages them yet.
+- Each pass of the scheduler reads all of a run's rows, so very large fan-outs
+  spend most of their time in scheduling.
+- A workflow's `concurrency` limits steps in flight, not overlapping runs.
+- Idempotency keys never expire.
 
 ## Target design
 
@@ -232,58 +229,59 @@ decide what a persisted step record has to store.
 
 ### Phase B: durability
 
-- [ ] **B1. Persisted run as a state machine**
-  - Build: `POST /workflows/:id/runs` returning `202` and a run id;
-    `workflow_runs` and `step_runs` collections; status transitions as
-    conditional updates with a version check; `GET /runs/:id`.
+- [x] **B1. Persisted run as a state machine** (done 2026-10-31)
+  - Build: `POST /workflows/:name/runs` and `POST /workflow/run` returning `202`
+    and a run id; `workflow_runs` and `run_events`; status transitions checked
+    by a state machine and written as conditional updates with a version check;
+    `GET /runs/:id` and `GET /runs/:id/result`. See
+    [run-history-design.md](run-history-design.md).
   - Teaches: asynchronous API design, state machines, optimistic concurrency,
     separating a definition from an execution.
   - Done when: a run's full history can be read back after the process
     restarts.
-  - Progress (2026-10-25): run history is in place (event timeline,
-    projected summary, `GET /runs/:id`, abandoned-run sweep); see
-    [run-history-design.md](run-history-design.md). Left for B1: asynchronous
-    runs (`202` and a run id) and status transitions as conditional updates.
 
-- [ ] **B2. API, scheduler and workers split**
+- [x] **B2. API, scheduler and workers split** (done 2026-10-31)
   - Build: a scheduler that queues ready steps; workers that claim a step with
-    a lease and heartbeat; requeue on lease expiry. First on MongoDB
-    (`findOneAndUpdate`), then BullMQ behind the same interface.
+    a lease and heartbeat; requeue on lease expiry, on a `StepQueue` port with
+    MongoDB (`findOneAndUpdate`) and BullMQ adapters; `ORCHALITE_ROLES` to run
+    each part as its own process; `delay` as a stored wait. See
+    [engine-design.md](engine-design.md).
   - Teaches: at-least-once delivery, leases and visibility timeouts, crash
     recovery, ports and adapters.
   - Done when: a test kills a worker mid-step and the run completes on another
     worker.
 
-- [ ] **B3. Failure semantics**
-  - Build: per-step retry policy with exponential backoff and jitter; timeouts
-    through `AbortSignal`; retryable versus terminal errors; a dead-letter
-    state; idempotency keys on the trigger API and on task side effects.
+- [x] **B3. Failure semantics** (done 2026-10-31)
+  - Build: per-step `retry` with exponential backoff and jitter; `timeoutMs`
+    through `AbortSignal`; retryable versus terminal errors; a dead-letter state
+    with `GET /dead-letters`; idempotency keys on the trigger API (the
+    `Idempotency-Key` header) and on task side effects.
   - Teaches: why "exactly once" is at-least-once plus idempotency.
   - Done when: a step that fails twice then succeeds produces its side effect
     exactly once.
 
-- [ ] **B4. Parallelism and backpressure**
+- [x] **B4. Parallelism and backpressure** (done 2026-10-31)
   - Build: independent steps run concurrently; `forEach` fans out across
-    workers; concurrency limits per workflow and per task; rate limiting per
-    connection.
+    workers; `concurrency` on a `forEach` step and on a workflow,
+    `ORCHALITE_TASK_LIMITS` per task, a window per run; `rateLimit` per connection.
   - Teaches: bounded concurrency, fairness, backpressure.
   - Done when: a 1,000-item fan-out respects a configured limit and one large
     run cannot starve others.
 
-- [ ] **B5. Sagas and triggers**
-  - Build: compensation steps that undo earlier steps on failure; cron
-    triggers guarded by a leader lock; webhook triggers with signature
-    verification; a transactional outbox for run events.
+- [x] **B5. Sagas and triggers** (done 2026-10-31)
+  - Build: `compensate` on a step, undoing finished steps in reverse on failure;
+    cron triggers guarded by a leader lock; webhook triggers (`POST /hooks/:name`)
+    with signature verification; `run_events` as a transactional outbox.
   - Teaches: consistency without distributed transactions, leader election,
     reliable event publishing.
   - Done when: the webhook automation use case rolls back cleanly when its
     last step fails.
 
-- [ ] **B6. Operability**
+- [x] **B6. Operability** (done 2026-10-31)
   - Build: structured logs with run and step correlation ids; OpenTelemetry
-    traces with one span per step; metrics for queue depth, step latency and
-    retry rate; graceful shutdown that drains in-flight steps; endpoints to
-    cancel a run and retry from the failed step.
+    traces with one span per attempt (`ORCHALITE_TRACES`); `GET /metrics` for
+    queue depth, step latency and retry rate; graceful shutdown that drains
+    in-flight steps; `POST /runs/:id/cancel` and `POST /runs/:id/retry`.
   - Teaches: what it takes to run and debug a distributed system in
     production.
   - Done when: a failed run can be diagnosed from telemetry alone, without
@@ -325,9 +323,9 @@ Several of these come back in later horizons, noted on each item.
 
 | Decision | Options | Leaning |
 | --- | --- | --- |
-| Where large step outputs live (needed for B1) | inline in `step_runs`, separate collection, object storage | Inline in the `StepSucceeded` event for now, with outputs over 256 KB stored as a preview; revisit with B1's async runs |
+| Where large step outputs live (needed for B1) | inline in `step_runs`, separate collection, object storage | Decided 2026-10-31: in full on the row, up to 8 MB; a preview over 256 KB in the event |
 | Run history model (needed for B1) | mutable status documents, append-only events with status derived from them | Decided 2026-10-25: event-sourced (`run_events`) with a projected summary (`workflow_runs`) |
-| Try Kafka as the step dispatch queue in B2 | yes as a side experiment, no | Open. Its limits with retries and delays are a useful lesson, but it is not the queue to keep |
+| Try Kafka as the step dispatch queue | yes as a side experiment, no | Open, and not attempted in B2. Its limits with retries and delays are a useful lesson, but it is not the queue to keep. The `StepQueue` contract tests would show those limits directly |
 
 ## Decision log
 
@@ -365,3 +363,40 @@ Several of these come back in later horizons, noted on each item.
 | 2026-10-25 | A run is recorded only once the engine accepts its definition and input; each run records its input with defaults and the stored version it came from | Rejected requests are not runs; the version link makes history meaningful as workflows change |
 | 2026-10-25 | Outputs over 256 KB are stored as a preview; all history is kept (no TTL) | Bounded event size without a second store yet; retention can be added when it matters |
 | 2026-10-25 | A canvas builder ships as a separate page next to the classic UI, storing plans through `/workflows` and keeping only drafts and layout in the browser | Built in parallel with phase A without touching engine code; one source of truth for definitions |
+| 2026-10-31 | Run requests return `202` with a run id; `?wait=true` holds the request open by polling the run's state, and returns `200` or the failed step's `500` | Execution no longer depends on the request. The wait only reads state, so it keeps working once API and workers are separate processes |
+| 2026-10-31 | `lastSeq` is the run's version: an append claims the next seq through the unique `(runId, seq)` index and retries on a collision; the summary is replaced only if its `lastSeq` is unchanged | Optimistic concurrency without locks, so any number of writers can share a run. A summary left behind by a crash catches up from the events on the next append |
+| 2026-10-31 | The projection rejects any event its state machine does not allow from the current state | A stale writer or an engine bug fails loudly instead of quietly rewriting history |
+| 2026-10-31 | The scheduler reads each run through `readRun`, which catches its summary up from the events before deciding anything | A process dying between the two writes left a stale summary, and the next scheduler repeated the event, was refused, and did so forever. The failover test caught it: repairing on append was not enough, because the append was what failed |
+| 2026-10-31 | `step_runs` holds each unit of work and its full output; `run_events` stays the timeline. Workers write only rows, and the scheduler derives lifecycle events by comparing rows with the summary | Items and leases need atomic per-row updates that a single summary document would turn into contention. One author per run keeps the timeline simple, and comparing state makes every pass safe to repeat after a crash. This settles where large outputs live: in full on the row, as a preview in the event |
+| 2026-10-31 | The scheduler is level-triggered and idempotent, so several can run at once | A crash or missed nudge only costs time; the next pass closes the gap. In-process nudges exist purely for latency |
+| 2026-10-31 | The queue uses a visibility timeout: claiming moves `visibleAt` forward by the lease | Expiry needs no reaper, because a dead worker's job simply becomes visible again |
+| 2026-10-31 | Each worker that takes a row raises its fencing token and can commit only under that value | A lease cannot stop a paused worker from waking up and writing. The check has to be at the write, not the claim |
+| 2026-10-31 | A job holds only the row id | All state stays in one place, so losing or duplicating a job costs nothing and any queue can be swapped in |
+| 2026-10-31 | BullMQ runs in manual fetch mode behind `StepQueue`; MongoDB stays the default (`ORCHALITE_QUEUE`) | The worker loop, leases and fencing stay the engine's own, so the two queues can be compared directly. BullMQ's retries and stalled limit stay out of the way, because the engine already counts both |
+| 2026-10-31 | The contract only promises that a lost job comes back, not when | The MongoDB queue returns one exactly at the end of its lease. BullMQ needs a stalled check to notice, up to two intervals later. That is the real difference between a visibility timeout and a lock with a sweeper |
+| 2026-10-31 | The scheduler re-enqueues active rows every 30 seconds | Redis can lose data that MongoDB would keep. Because rows are the truth and enqueueing is idempotent, a lost queue costs only time; a test flushes Redis mid-run and the run still finishes |
+| 2026-10-31 | `delay` throws `SuspendTask`: the job comes back at the wake-up time with `ctx.resumed` set; the cap rises to 90 days | A wait is a timestamp in the database, surviving restarts and holding no worker |
+| 2026-10-31 | The kill test runs compiled workers as real child processes and sends `SIGKILL` | An in-process stand-in cannot prove crash recovery (principle 3) |
+| 2026-10-31 | Any error is retryable unless the task throws `TerminalTaskError`; expressions and invalid params are always terminal, and HTTP 4xx is terminal except 408, 425 and 429 | Retrying is the safe default for unknown failures; what cannot change on a retry should fail at once |
+| 2026-10-31 | A step with no `retry` is tried once; every attempt has a timeout, 5 minutes by default | Retrying a side effect should be a decision in the definition, but a hung task must never hold a slot forever |
+| 2026-10-31 | `DEAD_LETTERED` means a step meant to be retried ran out of attempts, or workers vanished 5 times holding it; a step with no policy that fails is just `FAILED` | Dead letters are the operator's list of work that might have succeeded. A crash does not use up a retry, but it cannot be unlimited: a step that kills its worker would loop forever |
+| 2026-10-31 | A task's own side effects use `ctx.idempotencyKey`: `http.request` (writes) and `notify.webhook` send it as `Idempotency-Key`, and `mongo.insert` derives `_id` from it | Only the receiver can make a repeat harmless, so the engine's job is to hand it a key that never changes across retries and redeliveries |
+| 2026-10-31 | A trigger's idempotency key is claimed through a unique index before the run is recorded, with a fingerprint of the request; reuse for something else is a `409`. Keys do not expire yet | A repeat that finds the key but no run finishes the job, so a crash between the two writes is safe |
+| 2026-10-31 | Limits are enforced by admission, when the scheduler moves a row from `PENDING` to `QUEUED`, not by workers refusing jobs | Work that does not fit stays out of the queue, which is backpressure at the source, and it works the same for any queue |
+| 2026-10-31 | Admission is one pass over all runs, taking one row per run in turn from a rotating start, with a window per run (16 by default) | A pass per run would hand each freed slot to whichever run just finished something, so a large run would keep them. The window keeps the queue short so a new run is never far from the front |
+| 2026-10-31 | A retry's backoff holds its slot, while a stored wait does not | Retries would otherwise all come back at once past the limit. A stored wait does no work, and cannot be admitted again |
+| 2026-10-31 | A workflow's `concurrency` limits steps in flight across its runs, not how many runs overlap | It is what the roadmap asked for. Limiting overlapping runs, with a policy for what happens to the extra ones, is still open |
+| 2026-10-31 | Connection rate limits use GCRA, one timestamp per connection updated atomically; a limited step gives up its slot and returns when a call is allowed, using no attempt | No counters to reset and no window-edge bursts. Nothing happened, so it is not a failure |
+| 2026-10-31 | A saga undoes finished steps that declare `compensate`, each after everything built on it; a failed undo stops the way back and ends the run `COMPENSATION_FAILED` | Order matters when one step built on another. Carrying on past a failed undo could undo things in a state nobody planned for, so it stops and asks for a person |
+| 2026-10-31 | The step that failed is not undone, and `compensate` cannot be combined with `forEach` | A failed step is expected to have had no lasting effect, or to be safe to repeat. Undoing part of a fan-out needs its own design, and no use case needs it yet |
+| 2026-10-31 | Undos retry 5 times by default, even where the step itself has no `retry` | A rollback that gives up leaves real inconsistency |
+| 2026-10-31 | One scheduler leads through a lease in `engine_locks`; the others stand by. Everything it does stays safe to overlap | A lease cannot rule out two leaders for a moment, so it is not trusted for correctness. It makes limits exact and avoids duplicate work; idempotency keys keep overlaps harmless |
+| 2026-10-31 | A cron run's idempotency key names its scheduled time; a trigger that missed several times fires once. Cron is UTC, with an optional seconds field | Moving the trigger on and starting the run cannot be atomic, and the key makes that safe. A burst of catch-up runs after an outage is rarely what anyone wants |
+| 2026-10-31 | Webhook signatures are HMAC-SHA256 over `timestamp.rawBody`, compared in constant time, with 5 minutes of tolerance; secrets are encrypted at rest and a generated one is shown once | Signing the exact bytes received means re-serialising cannot break it or hide a change, and the timestamp limits replay. A repeated delivery id is one run |
+| 2026-10-31 | `run_events` is the outbox, with a `published` flag behind a partial index; a relay publishes at-least-once to a webhook, with Kafka as a later adapter | The usual outbox exists to write a change and its event atomically. In an event log they are one insert, so no transaction is needed. Consumers deduplicate by `(runId, seq)` |
+| 2026-10-31 | A run's trace id is a hash of its id, and the run's span id another; step spans name that as a remote parent, and the scheduler writes the run span at the end | Spans from separate processes join one trace with nothing passed between them, so a job only ever needs the row id |
+| 2026-10-31 | One span per attempt rather than per step; logs are JSON lines with `runId`, `stepId` and `traceId`; neither carries params or outputs | Retries are what you need to see in a failure. Params can hold secrets, and logs travel further than the database |
+| 2026-10-31 | Metrics use `prom-client`, with gauges read from the database at scrape time; a process with no API can expose them through `ORCHALITE_METRICS_PORT` | The lesson is in what to measure, not the text format. Reading depth at scrape time means it cannot drift |
+| 2026-10-31 | Shutdown drains: no new work, running steps get a grace period (20 seconds), then are aborted and handed straight back, using no attempt | Deploys are routine and should not look like crashes, or make anything wait out a lease |
+| 2026-10-31 | Cancelling skips what has not started and aborts what has, through a flag workers check every second; it does not run compensations | Cancel means stop. Whether to reverse finished work is a separate decision, and no use case has needed it yet |
+| 2026-10-31 | Retrying a run deletes the rows that did not succeed and lets the scheduler plan them again, for `FAILED` and `CANCELLED` runs only; idempotency keys stay the same | Planning is already idempotent, so succeeded steps and forEach items stand with no extra code. A `COMPENSATED` run has been undone, so running its tail again would act on state that is gone. An unchanged key means a step that did take effect is not done twice |
