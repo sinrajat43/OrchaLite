@@ -25,6 +25,8 @@ export type MongoInsertOutput = Static<typeof MongoInsertOutputSchema>;
 export class MongoInsertTask implements Task<MongoInsertParams, MongoInsertOutput> {
   readonly paramsSchema = MongoInsertParamsSchema;
   readonly outputSchema = MongoInsertOutputSchema;
+  /** Ids derived from the idempotency key make a repeat insert nothing new */
+  readonly onInterrupted = 'rerun' as const;
 
   async execute({ params, logger, idempotencyKey }: TaskContext<MongoInsertParams>): Promise<MongoInsertOutput> {
     const { db } = mongoose.connection;

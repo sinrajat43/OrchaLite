@@ -47,7 +47,7 @@ export class InMemoryRunStore implements RunStore {
   }
 
   async findRunning(): Promise<RunSummary[]> {
-    return [...this.runs.values()].filter(run => ['RUNNING', 'COMPENSATING', 'CANCELLING'].includes(run.status)).map(run => structuredClone(run));
+    return [...this.runs.values()].filter(run => ['RUNNING', 'COMPENSATING', 'CANCELLING', 'PAUSED'].includes(run.status)).map(run => structuredClone(run));
   }
 
   async insertStepRuns(rows: StepRun[]): Promise<void> {
@@ -137,6 +137,18 @@ export class InMemoryRunStore implements RunStore {
       .slice(-limit)
       .reverse()
       .map(({ output, ...row }) => structuredClone(row));
+  }
+
+  async listPausedSteps(limit: number, runId?: string): Promise<StepRun[]> {
+    return [...this.stepRuns.values()]
+      .filter(row => row.status === 'PAUSED' && (!runId || row.runId === runId))
+      .sort((a, b) => new Date(a.pause?.at ?? 0).getTime() - new Date(b.pause?.at ?? 0).getTime())
+      .slice(0, limit)
+      .map(({ output, ...row }) => structuredClone(row));
+  }
+
+  async countPausedSteps(): Promise<number> {
+    return [...this.stepRuns.values()].filter(row => row.status === 'PAUSED').length;
   }
 
   async claimRunRequest(request: RunRequest): Promise<RunRequest> {

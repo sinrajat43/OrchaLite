@@ -1,21 +1,21 @@
 import { Logger } from '@nestjs/common';
 import { hostname } from 'os';
 import { randomBytes } from 'crypto';
-import { resolveTemplate } from '../expressions/template';
 import { formatSchemaErrors, validatorFor } from '../orchestrator/schema-validator';
 import { TaskLookup } from '../orchestrator/task-registry.service';
 import { RetryPolicy } from '../orchestrator/workflow-definition';
 import { appendRunEvent } from '../runs/run-recorder';
 import { RunStore } from '../runs/run-store';
 import { RunSummary } from '../runs/run.types';
-import { ConnectionLookup, HttpConnection, SuspendTask, TaskLogger, TerminalTaskError } from '../tasks/task.interface';
+import { ConnectionLookup, FailurePolicy, HttpConnection, InterruptPolicy, OutcomeUnknownError, SuspendTask, TaskLogger, TerminalTaskError } from '../tasks/task.interface';
 import { CompiledRuns } from './compiled-runs';
 import { EngineOptions } from './engine-options';
 import { EngineSignals } from './engine-signals';
 import { RateLimited, RateLimiter } from './rate-limiter';
 import { noTelemetry, StepOutcome, Telemetry } from '../telemetry/telemetry';
 import { Claim, StepQueue } from './step-queue';
-import { isFinished, StepRun } from './step-run';
+import { resolveStepParams } from './step-params';
+import { idempotencyKeyOf, isFinished, StepRun } from './step-run';
 
 export interface WorkerDeps {
   store: RunStore;
@@ -65,6 +65,17 @@ class Cancelled extends Error {}
 /** This worker is shutting down and ran out of time; the step goes back for another */
 class Drained extends Error {}
 
+/** The task stopped without an answer: it ran out of time, or says itself that it cannot tell what happened */
+class Interrupted extends Error {
+  /**
+   * @param why - Completes "Outcome unknown: ..."
+   * @param asFailure - The error to report if the step is safe to repeat, so this is only a failed try
+   */
+  constructor(readonly why: string, readonly asFailure: string) {
+    super(why);
+  }
+}
+
 /** Each is a reason the worker stopped the task; a task's own error after one of these is just its reaction */
 const isStopReason = (reason: unknown): boolean => reason instanceof LeaseLost || reason instanceof Cancelled || reason instanceof Drained;
 
@@ -75,6 +86,10 @@ const CANCEL_CHECK_MS = 1000;
  * keeps renewing while the task runs; if the process dies the renewals stop, the
  * lease runs out and another worker gets the job. So a task can start twice, and
  * every commit is fenced so only the latest holder's result counts.
+ *
+ * A step that was stopped before it could answer (a timeout, a worker that died
+ * or shut down) is handled as its onInterrupted setting says, because repeating
+ * it is only safe when its author or its task says so.
  *
  * Workers only write step rows. The scheduler reads them and does the rest.
  */
@@ -155,6 +170,20 @@ export class Worker {
     // A worker died after asking to wait but before releasing the job
     if (row.notBefore && new Date(row.notBefore).getTime() > Date.now()) return queue.release(claim, new Date(row.notBefore));
 
+    // Still RUNNING, so the worker that held it vanished mid-step and its request may have landed
+    if (row.status === 'RUNNING') {
+      const { onInterrupted } = await this.policies(row);
+      this.telemetry.stepInterrupted(row.task, onInterrupted);
+      if (onInterrupted !== 'rerun') {
+        const changes = this.interrupted(onInterrupted, 'the worker running this step stopped before it finished');
+        // Taking the fence shuts out the old worker, should it still be alive and about to commit
+        const routed = await store.updateStepRun(row.id, { fence: row.fence, status: ['RUNNING'] }, changes, { takeFence: true });
+        if (routed) await queue.ack(claim);
+        signals.runChanged(row.runId);
+        return;
+      }
+    }
+
     // Every take of a row ended in a failure on record, a yield, or a worker that vanished
     const lost = row.fence - (row.failures?.length ?? 0) - (row.yields ?? 0);
     if (lost >= options.maxLostDeliveries) {
@@ -206,12 +235,6 @@ export class Worker {
         signals.runChanged(row.runId);
         return;
       }
-      if (error instanceof Drained) {
-        end('requeued');
-        const handedBack = await store.updateStepRun(row.id, { fence: taken.fence }, { status: 'QUEUED', yields: (taken.yields ?? 0) + 1 });
-        if (handedBack) await queue.release(claim);
-        return;
-      }
       if (error instanceof SuspendTask) {
         end('waiting');
         const notBefore = new Date(Date.now() + error.ms);
@@ -230,14 +253,34 @@ export class Worker {
         if (waiting) await queue.release(claim, notBefore);
         return;
       }
-      if (!(error instanceof StepFailure)) {
-        end('lease_lost', (error as Error).message);
-        throw error;
+      const { onInterrupted, onFailure } = await this.policies(taken);
+      if (error instanceof Drained) {
+        this.telemetry.stepInterrupted(row.task, onInterrupted);
+        if (onInterrupted === 'rerun') {
+          end('requeued');
+          const handedBack = await store.updateStepRun(row.id, { fence: taken.fence }, { status: 'QUEUED', yields: (taken.yields ?? 0) + 1 });
+          if (handedBack) await queue.release(claim);
+          return;
+        }
+        changes = this.interrupted(onInterrupted, 'its worker shut down while the step was running');
+      } else if (error instanceof Interrupted) {
+        this.telemetry.stepInterrupted(row.task, onInterrupted);
+        // Safe to repeat, so this is one more failed try
+        if (onInterrupted === 'rerun') error = new StepFailure(error.asFailure, true);
+        else changes = this.interrupted(onInterrupted, error.why);
       }
-      changes = await this.afterFailure(taken, claim, error);
       if (!changes) {
-        end('retried', error.message);
-        return;
+        if (!(error instanceof StepFailure)) {
+          end('lease_lost', (error as Error).message);
+          throw error;
+        }
+        changes = await this.afterFailure(taken, claim, error);
+        if (!changes) {
+          end('retried', error.message);
+          return;
+        }
+        if (onFailure === 'pause') changes = { status: 'PAUSED', pause: { reason: 'failed', error: changes.error, at: new Date() } };
+        else if (onFailure === 'final') changes.final = true;
       }
     } finally {
       stopHeartbeat();
@@ -245,7 +288,7 @@ export class Worker {
     }
 
     const stepLog = this.telemetry.logger({ runId: row.runId, stepId: row.stepId, task: row.task, index: row.index, workerId: this.id });
-    const committed = await store.updateStepRun(row.id, { fence: taken.fence }, { ...changes, endedAt: new Date() });
+    const committed = await store.updateStepRun(row.id, { fence: taken.fence }, changes.status === 'PAUSED' ? changes : { ...changes, endedAt: new Date() });
     if (!committed) {
       end('lease_lost');
       this.logger.warn(`Worker ${this.id}: lost ${row.id} to a newer delivery; dropping this result`);
@@ -254,12 +297,39 @@ export class Worker {
     if (changes.status === 'SUCCEEDED') {
       end('succeeded');
       stepLog.log('Step succeeded');
+    } else if (changes.status === 'PAUSED') {
+      end('paused', changes.pause.error);
+      stepLog.warn(`Step paused for a person to look at: ${changes.pause.error}`);
     } else {
       end(changes.status === 'DEAD_LETTERED' ? 'dead_lettered' : 'failed', changes.error);
       stepLog.error(`Step ${changes.status === 'DEAD_LETTERED' ? 'dead-lettered' : 'failed'}: ${changes.error}`);
     }
     await queue.ack(claim);
     signals.runChanged(row.runId);
+  }
+
+  /**
+   * What the step's definition says to do when it is interrupted or fails. Undoing
+   * a step is always tried again, since a rollback left half done helps nobody.
+   * A run or definition that cannot be read gets the defaults: the step is about
+   * to fail for that reason anyway.
+   */
+  private async policies(row: StepRun): Promise<{ onInterrupted: InterruptPolicy; onFailure: FailurePolicy }> {
+    if (row.compensation) return { onInterrupted: 'rerun', onFailure: 'fail' };
+    try {
+      const run = await this.deps.store.getRun(row.runId);
+      const { onInterrupted, onFailure } = this.compiled.steps(run).get(row.stepId);
+      return { onInterrupted, onFailure };
+    } catch {
+      return { onInterrupted: 'rerun', onFailure: 'fail' };
+    }
+  }
+
+  /** How a step that was stopped with its outcome unknown ends up, unless it is simply run again */
+  private interrupted(policy: Exclude<InterruptPolicy, 'rerun'>, why: string): Partial<StepRun> {
+    const error = `Outcome unknown: ${why}`;
+    if (policy === 'pause') return { status: 'PAUSED', pause: { reason: 'outcome_unknown', error, at: new Date() } };
+    return { status: 'FAILED', error, outcomeUnknown: true, endedAt: new Date(), ...(policy === 'final' ? { final: true } : {}) };
   }
 
   /**
@@ -349,6 +419,7 @@ export class Worker {
    * Resolves the row's params and runs its task
    * @throws StepFailure if the step failed
    * @throws LeaseLost, Cancelled or Drained if the worker stopped the task
+   * @throws Interrupted if the task outlasted its limit, or cannot tell whether its effect happened
    * @throws SuspendTask if the task asked to wait
    * @throws RateLimited if a connection it uses is out of calls for now
    */
@@ -368,20 +439,11 @@ export class Worker {
     const task = tasks.get(row.task);
     if (!compiled || !task) throw new StepFailure(`This worker has no task "${row.task}"`);
 
-    // Undoing a step can also read what the step itself produced
-    const visible = row.compensation ? [...compiled.upstream, row.stepId] : [...compiled.upstream];
-    const outputs = await store.getStepOutputs(row.runId, visible);
-    const scope = {
-      input: run.input ?? {},
-      steps: Object.fromEntries(visible.map(id => [id, { output: outputs[id] }])),
-      ...(row.index === undefined ? {} : { item: row.item, index: row.index }),
-    };
-
     let params: Record<string, unknown>;
     try {
-      params = (await resolveTemplate(row.compensation ? compiled.compensate.params : compiled.params, scope, 'params')) as Record<string, unknown>;
+      params = await resolveStepParams(store, run, compiled, row);
     } catch (error) {
-      throw new StepFailure(`Could not resolve params: ${(error as Error).message}`);
+      throw new StepFailure((error as Error).message);
     }
 
     // Expressions can produce anything, so check the resolved params; this also fills in defaults
@@ -406,7 +468,7 @@ export class Worker {
         params,
         signal: abort.signal,
         attempt: (row.failures?.length ?? 0) + 1,
-        idempotencyKey: row.id,
+        idempotencyKey: idempotencyKeyOf(row),
         logger: createLogger(`${row.task} run=${row.runId} step=${row.stepId}${row.compensation ? ' compensate' : ''}${label}`),
         connections: this.limitedConnections(),
         resumed: row.resumed === true,
@@ -416,8 +478,10 @@ export class Worker {
       // The stop reason wins over whatever the aborted task threw, usually "canceled"
       if (isStopReason(abort.signal.reason)) throw abort.signal.reason;
       if (error instanceof SuspendTask || error instanceof RateLimited) throw error;
-      const message = `Task execution failed${label}: ${(error as Error)?.message ?? error}`;
-      throw new StepFailure(message, !(error instanceof TerminalTaskError));
+      const failure = `Task execution failed${label}: ${(error as Error)?.message ?? error}`;
+      if (abort.signal.reason === timedOut) throw new Interrupted(`the step timed out after ${timeoutMs} ms${label}`, failure);
+      if (error instanceof OutcomeUnknownError) throw new Interrupted(`${error.message}${label}`, failure);
+      throw new StepFailure(failure, !(error instanceof TerminalTaskError));
     } finally {
       clearTimeout(timer);
     }

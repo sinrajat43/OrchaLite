@@ -43,7 +43,7 @@ export class EngineService implements OnApplicationBootstrap, BeforeApplicationS
 
   async onApplicationBootstrap(): Promise<void> {
     const { store, queue, limiter, tasks, connections, signals, options, telemetry } = this;
-    telemetry.onCollect(async () => ({ queue: await queue.depth(), activeRuns: await store.countActiveRuns() }));
+    telemetry.onCollect(async () => ({ queue: await queue.depth(), activeRuns: await store.countActiveRuns(), pausedSteps: await store.countPausedSteps() }));
     if (options.roles.includes('scheduler')) {
       await this.abandonLegacyRuns();
       // Several schedulers can run for failover; the one holding the lock does the work

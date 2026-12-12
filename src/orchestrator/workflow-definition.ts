@@ -1,7 +1,7 @@
 import { ValidateFunction } from 'ajv';
 import { compileTemplate, findReferences, Template } from '../expressions/template';
 import { ajv, formatSchemaErrors, validatorFor } from './schema-validator';
-import { Task } from '../tasks/task.interface';
+import { DEFAULT_INTERRUPT_POLICY, FAILURE_POLICIES, FailurePolicy, INTERRUPT_POLICIES, InterruptPolicy, Task } from '../tasks/task.interface';
 import { TaskLookup } from './task-registry.service';
 
 /** A JSON Schema type name, or a full JSON Schema for the value */
@@ -25,6 +25,10 @@ export interface WorkflowStep {
   concurrency?: number;
   /** What undoes this step if a later step fails; can read this step's own output */
   compensate?: Compensation;
+  /** What to do if the step is stopped with its outcome unknown; the task's own answer by default, else pause */
+  onInterrupted?: InterruptPolicy;
+  /** What to do once the step has reported an error and has no tries left; fail by default */
+  onFailure?: FailurePolicy;
 }
 
 export interface Compensation {
@@ -62,6 +66,9 @@ export interface CompiledStep {
   /** Every step this one depends on, directly or not */
   upstream: Set<string>;
   compensate?: { task: string; params: Template };
+  /** The step's setting, or its task's, or the default */
+  onInterrupted: InterruptPolicy;
+  onFailure: FailurePolicy;
 }
 
 export interface CompiledWorkflow {
@@ -237,6 +244,15 @@ export function validateWorkflow(definition: WorkflowDefinition, tasks: TaskLook
       issues.push(...formatSchemaErrors(validateRetry.errors, 'retry').map(issue => `${where} ${issue}`));
     }
 
+    if (step.onInterrupted !== undefined && !INTERRUPT_POLICIES.includes(step.onInterrupted)) {
+      issues.push(`${where} onInterrupted must be one of ${INTERRUPT_POLICIES.join(', ')}`);
+    }
+    if (step.onFailure !== undefined && !FAILURE_POLICIES.includes(step.onFailure)) {
+      issues.push(`${where} onFailure must be one of ${FAILURE_POLICIES.join(', ')}`);
+    }
+    const declared = typeof task?.onInterrupted === 'function' ? task.onInterrupted(step.params ?? {}) : task?.onInterrupted;
+    const onInterrupted = step.onInterrupted ?? declared ?? DEFAULT_INTERRUPT_POLICY;
+
     // when and forEach are each a single expression, evaluated once before the step runs
     const control = (['when', 'forEach'] as const).map(field => {
       if (step[field] === undefined) return undefined;
@@ -289,7 +305,7 @@ export function validateWorkflow(definition: WorkflowDefinition, tasks: TaskLook
       }
     }
 
-    return { step, params: params.template, when: control[0]?.template, forEach: control[1]?.template, upstream, compensate };
+    return { step, params: params.template, when: control[0]?.template, forEach: control[1]?.template, upstream, compensate, onInterrupted, onFailure: step.onFailure ?? 'fail' };
   });
 
   if (issues.length > 0) {

@@ -63,7 +63,12 @@ stateDiagram-v2
     RUNNING --> WAITING: retry backoff, stored wait, or rate limit
     WAITING --> RUNNING: claimed at notBefore
     RUNNING --> QUEUED: handed back during shutdown
-    RUNNING --> RUNNING: lease ran out, another worker claimed it
+    RUNNING --> RUNNING: lease ran out, another worker claimed it (onInterrupted is rerun)
+    RUNNING --> PAUSED: outcome unknown, or failed with onFailure pause
+    PAUSED --> PENDING: an operator reruns it
+    PAUSED --> SUCCEEDED: an operator gives its output
+    PAUSED --> FAILED: an operator marks it failed
+    PAUSED --> CANCELLED: run cancelled
     RUNNING --> CANCELLED: run cancelled
     PENDING --> SKIPPED: earlier failure, or run cancelled
     QUEUED --> SKIPPED
@@ -101,7 +106,7 @@ up to two intervals after the lease.
 
 | What breaks | What happens |
 | --- | --- |
-| Worker dies mid-step | Its renewals stop, the lease runs out, and another worker takes the job. The step runs again, under the same idempotency key |
+| Worker dies mid-step | Its renewals stop, the lease runs out, and another worker takes the job. What it does with it follows the step's `onInterrupted`: run it again under the same idempotency key, pause it, or fail it |
 | Worker stalls and wakes up after being replaced | Its commit fails the fence check, so its result is dropped. It also aborts its task once it sees the lease is gone |
 | Worker dies after commit, before acknowledging | The job comes back, finds the row finished, and is acknowledged |
 | A step keeps killing its worker | After 5 lost deliveries it is dead-lettered instead of looping |
@@ -111,13 +116,70 @@ up to two intervals after the lease.
 | Process dies between queueing a job and marking the row | The next pass queues it again, which changes nothing |
 | The queue loses its jobs (Redis without persistence) | The scheduler re-enqueues active rows every 30 seconds, and a job still there is unaffected |
 | Client repeats a request | An `Idempotency-Key` returns the first run |
-| Worker is deployed | It drains: no new work, a grace period for what is running, then hands the rest straight back |
+| Worker is deployed | It drains: no new work, a grace period for what is running, then hands back what is safe to repeat and pauses or fails the rest, by `onInterrupted` |
+| A step times out, or a write's connection drops | Nobody knows if its effect happened, so it follows `onInterrupted` like a crash does |
 
 What this does not give is exactly-once execution, because nothing can. A step can
 run twice. The engine's part is a key that never changes across retries and
 redeliveries; a side effect is exactly-once only if its receiver uses that key.
 `http.request` and `notify.webhook` send it, `mongo.insert` derives ids from it,
 and `mongo.upsert` is naturally repeatable.
+
+## When the outcome is unknown
+
+A failure comes in two kinds, and the engine handles them differently.
+
+- The task **reported an error**: the request was refused, or the answer was a
+  503. Nothing happened, so trying again is safe. This is what `retry` is for,
+  and `onFailure` says what to do once the tries run out.
+- The step was **interrupted**: it timed out, its worker died or shut down, or
+  a write got no answer. The request may have landed. Fencing only protects the
+  engine's own record, and the idempotency key only helps if the receiver uses
+  it. So repeating is a decision, made by `onInterrupted`.
+
+`onInterrupted` is `rerun`, `pause`, `fail` or `final`. A step's own setting
+wins; otherwise its task answers, and a task that says nothing gets `pause`.
+The built-in tasks answer for themselves: reads, transforms and the MongoDB
+tasks are `rerun`, `http.request` is `rerun` for `GET` and `HEAD` and `pause`
+for writes, and `notify.webhook` is `pause`. A task that cannot tell whether
+its write landed throws `OutcomeUnknownError`, which is routed the same way; a
+connection that was refused never left, so that stays an ordinary error.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as Worker
+    participant R as step_runs
+    participant S as Scheduler
+    participant O as Operator
+
+    W->>R: charge times out: PAUSED, reason outcome_unknown
+    Note over W: The job is acknowledged. A paused step holds no slot and no lease
+    S->>S: StepPaused. Other branches carry on
+    S->>S: nothing else can move: RunPaused
+    O->>R: looks at the target, then acts: PAUSED to PENDING, SUCCEEDED or FAILED
+    S->>S: paused rows changed: RunResumed, and the run carries on
+```
+
+A paused step waits for a person, with no time limit. Each action is one
+conditional update from `PAUSED`, so two operators cannot both act.
+
+| Action | What it does |
+| --- | --- |
+| Rerun | Back to `PENDING` with its tries starting over. The same params keep the idempotency key. Changed params are a different request, so the key gets a version suffix, and the API warns that this can repeat the effect |
+| Mark succeeded | The operator supplies the output, checked against the task's output schema, and later steps read it |
+| Mark failed | The run fails as usual and earlier steps are undone. The step itself is not, since nobody knows what there is to undo |
+
+Changed params apply to that step row only and are literal values checked
+against the task's schema. A `StepResolved` event records the action with the
+old and new values. `final` marks a failure that `POST /runs/:id/retry`
+refuses. When a worker pauses a step it finds abandoned, it takes the fence, so
+the worker that had it cannot commit over an operator's decision.
+
+The scheduler stays the only author of lifecycle events: it derives
+`StepPaused`, `StepResumed`, `RunPaused` and `RunResumed` from the rows. A
+paused run stays on its list, so a crash between an operator's row update and
+anything else costs nothing.
 
 ## Failure and rollback
 

@@ -27,6 +27,25 @@ export interface ConnectionLookup {
 }
 
 /**
+ * What to do with a step that was stopped before it could say how it ended: a
+ * timeout, or a worker that died or shut down mid-step. Its request may or may
+ * not have landed.
+ * - rerun: run it again; right for reads and for writes that are safe to repeat
+ * - pause: hold it for a person to rerun, or to mark as succeeded or failed
+ * - fail: fail the step, saying the outcome is unknown
+ * - final: fail it, and refuse to retry the run
+ */
+export const INTERRUPT_POLICIES = ['rerun', 'pause', 'fail', 'final'] as const;
+export type InterruptPolicy = (typeof INTERRUPT_POLICIES)[number];
+
+/** What to do once a step has reported an error and has no tries left */
+export const FAILURE_POLICIES = ['fail', 'pause', 'final'] as const;
+export type FailurePolicy = (typeof FAILURE_POLICIES)[number];
+
+/** Used when neither the step nor its task says: an unknown side effect is not repeated without a person */
+export const DEFAULT_INTERRUPT_POLICY: InterruptPolicy = 'pause';
+
+/**
  * Everything the engine hands a task for one execution of one step
  * @template TParams - Type of the step's params
  */
@@ -59,6 +78,12 @@ export interface Task<TParams = any, TOutput = any> {
   readonly paramsSchema: TSchema;
   /** JSON Schema of the output, so later steps can be checked against it */
   readonly outputSchema: TSchema;
+  /**
+   * Whether an interrupted execution is safe to repeat; a step can override it.
+   * A function gets the step's params as written, so values may still be
+   * {{ ... }} expressions. Without it, an interrupted step is paused.
+   */
+  readonly onInterrupted?: InterruptPolicy | ((params: Record<string, unknown>) => InterruptPolicy);
 
   /**
    * Checks beyond the schema, run at submit time on the step's params as
@@ -83,6 +108,18 @@ export class TerminalTaskError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'TerminalTaskError';
+  }
+}
+
+/**
+ * Thrown by a task that cannot tell whether its effect happened, such as a
+ * write whose connection dropped before the answer arrived. The engine treats
+ * it as it does a timeout: by the step's onInterrupted setting.
+ */
+export class OutcomeUnknownError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OutcomeUnknownError';
   }
 }
 

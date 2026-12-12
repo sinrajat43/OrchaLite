@@ -62,3 +62,12 @@ export function requireUrlOrConnection(params: Record<string, unknown>): string[
     ? ['params needs url, connection, or both']
     : [];
 }
+
+/** Network errors that mean the request never left, so it cannot have taken effect */
+const NOT_SENT = ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ERR_INVALID_URL', 'ERR_BAD_OPTION', 'ERR_BAD_OPTION_VALUE'];
+
+/**
+ * Whether a request that got no response may still have been acted on: it was
+ * sent, or may have been, and then the connection dropped or the wait ran out
+ */
+export const mayHaveLanded = (error: unknown): boolean => !NOT_SENT.includes((error as { code?: string })?.code);

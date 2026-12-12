@@ -34,6 +34,11 @@ const StepSummarySchema = new Schema(
     retries: Number,
     compensation: String,
     compensationError: String,
+    // Mixed, so a step that never paused stores neither field
+    pause: Schema.Types.Mixed,
+    pausedItems: Schema.Types.Mixed,
+    final: Boolean,
+    outcomeUnknown: Boolean,
   },
   { _id: false }
 );
@@ -52,6 +57,7 @@ const RunSummarySchema = new Schema(
     execution: String,
     failedStepId: String,
     error: String,
+    pausedOn: Schema.Types.Mixed,
     steps: [StepSummarySchema],
     lastSeq: Number,
   },
@@ -86,6 +92,11 @@ const StepRunSchema = new Schema(
     cancelRequested: Boolean,
     yields: Number,
     failures: [{ _id: false, attempt: Number, error: String, at: Date }],
+    pause: Schema.Types.Mixed,
+    paramsOverride: Schema.Types.Mixed,
+    keyVersion: Number,
+    final: Boolean,
+    outcomeUnknown: Boolean,
     startedAt: Date,
     endedAt: Date,
   },
@@ -109,7 +120,8 @@ const StepRunModel: Model<any> = models.StepRun ?? model('StepRun', StepRunSchem
 
 const RunRequestModel: Model<any> = models.RunRequest ?? model('RunRequest', RunRequestSchema, 'run_requests');
 
-const ACTIVE_RUN_STATUSES = ['RUNNING', 'COMPENSATING', 'CANCELLING'];
+// A paused run does no work, but the scheduler still watches it for an operator's action
+const ACTIVE_RUN_STATUSES = ['RUNNING', 'COMPENSATING', 'CANCELLING', 'PAUSED'];
 
 const toRow = ({ _id, ...row }: any): StepRun => ({ id: _id, ...row });
 const toEvent = ({ _id, published, ...event }: any): RunEvent => event;
@@ -252,6 +264,15 @@ export class MongoRunStore implements RunStore {
   async listDeadLetters(limit: number): Promise<StepRun[]> {
     const rows = await StepRunModel.find({ status: 'DEAD_LETTERED' }, { output: 0 }).sort({ _id: -1 }).limit(limit).lean();
     return rows.map(toRow);
+  }
+
+  async listPausedSteps(limit: number, runId?: string): Promise<StepRun[]> {
+    const rows = await StepRunModel.find({ status: 'PAUSED', ...(runId ? { runId } : {}) }, { output: 0 }).sort({ 'pause.at': 1 }).limit(limit).lean();
+    return rows.map(toRow);
+  }
+
+  countPausedSteps(): Promise<number> {
+    return StepRunModel.countDocuments({ status: 'PAUSED' });
   }
 
   async claimRunRequest(request: RunRequest): Promise<RunRequest> {

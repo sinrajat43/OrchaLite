@@ -282,6 +282,8 @@ instead of starting another. Reusing a key for a different request is a `409`.
 | `retry` | Tries in total, with exponential backoff and jitter. Once by default. Errors a task marks terminal, such as most HTTP 4xx, are not retried. Out of attempts, the step goes to `/dead-letters` |
 | `timeoutMs` | Limit for one attempt; 5 minutes by default. The task's `signal` is aborted |
 | `compensate` | Undoes this step if a later step fails. Finished steps are undone latest first, and the run ends `COMPENSATED`, or `COMPENSATION_FAILED` if an undo gives up |
+| `onInterrupted` | What to do when the step is stopped before it answers, so nobody knows if its effect happened: a timeout, a worker that died or shut down, or a write whose connection dropped. `rerun` runs it again, `pause` holds it for a person, `fail` fails it saying the outcome is unknown, and `final` fails it and refuses to retry the run. By default the task decides (`GET /tasks` shows how), and a task that does not say is paused |
+| `onFailure` | What to do once the step has reported an error and has no tries left: `fail` (the default), `pause`, or `final` |
 | `when`, `forEach` | Run the step conditionally, or once per item |
 | `concurrency` | On a `forEach` step: items in flight at once. On a definition: steps in flight across all its runs |
 
@@ -314,9 +316,13 @@ Every run the engine accepts is recorded in MongoDB: an append-only timeline in
 | `GET /runs/:id/result` | The run's status and each step's full output |
 | `GET /runs/:id/events` | The full timeline (outputs over 256 KB appear as a preview) |
 | `POST /runs/:id/cancel` | Skips what has not started and aborts what has; the run ends `CANCELLED`. Finished steps are not undone |
-| `POST /runs/:id/retry` | Runs a `FAILED` or `CANCELLED` run again from where it stopped; what succeeded stands |
+| `POST /runs/:id/retry` | Runs a `FAILED` or `CANCELLED` run again from where it stopped; what succeeded stands. Refused with `409` if a step failed as `final` |
 | `GET /dead-letters` | Steps the engine gave up on, and why |
-| `GET /metrics` | Prometheus metrics: queue depth, step latency, attempts by outcome, runs |
+| `GET /paused`, `GET /runs/:id/paused` | Steps waiting for a person, with why, the params a rerun would send and its idempotency key |
+| `POST /runs/:id/steps/:stepId/rerun` | Runs a paused step again. With no body it keeps its idempotency key; `{ "params": {...} }` replaces its params and gets a new key, so it can repeat the effect if the first request landed. `index` names one item of a `forEach` step, here and below |
+| `POST /runs/:id/steps/:stepId/succeed` | Ends a paused step as succeeded with `{ "output": ... }`, which later steps read |
+| `POST /runs/:id/steps/:stepId/fail` | Ends a paused step as failed, with an optional `reason`. The run fails as usual, undoing earlier steps |
+| `GET /metrics` | Prometheus metrics: queue depth, step latency, attempts by outcome, runs, steps interrupted and steps paused |
 
 ### Triggers
 

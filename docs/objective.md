@@ -100,7 +100,8 @@ part by hand and understanding why those tools are designed the way they are.
 
 ## Where the project is today
 
-As of 2026-10-31, phases A and B are done, so horizon 1 is complete. See [engine-design.md](engine-design.md) for how the
+As of 2026-12-12, phases A and B are done and merged, and phase C is under way
+(C1 done). See [engine-design.md](engine-design.md) for how the
 durable engine works.
 
 - Workflows are JSON definitions with declared `input`, `{{ }}` JSONata
@@ -118,6 +119,9 @@ durable engine works.
 - Steps can retry with backoff, time out, wait durably, run in parallel under
   limits, and undo earlier steps when a later one fails. Side effects are made
   safe to repeat with idempotency keys.
+- A step that is stopped with its outcome unknown is rerun, paused or failed
+  as it or its task says, and a paused step waits for a person to rerun it or
+  say how it ended.
 - Cron and signed webhook triggers start runs, and run events are published
   through an outbox.
 - Logs, traces and metrics cover every attempt, and runs can be cancelled or
@@ -130,7 +134,10 @@ Known limits, none blocking horizon 1:
 - Triggers have an API only; neither UI page manages them yet.
 - Each pass of the scheduler reads all of a run's rows, so very large fan-outs
   spend most of their time in scheduling.
-- A workflow's `concurrency` limits steps in flight, not overlapping runs.
+- A workflow's `concurrency` limits steps in flight, not overlapping runs (C2).
+- The scheduler visits paused runs on every tick, reading their rows.
+- The canvas builder does not show paused steps or edit `onInterrupted` and
+  `onFailure`; the classic page does.
 - Idempotency keys never expire.
 
 ## Target design
@@ -287,6 +294,43 @@ decide what a persisted step record has to store.
   - Done when: a failed run can be diagnosed from telemetry alone, without
     reading the database by hand.
 
+### Phase C: closing the gaps
+
+Agreed 2026-11-01, after reviewing phase B against the finish line. It comes
+before horizon 2, so that horizon 2 ports a finished state machine.
+
+- [x] **C1. Failure routing and a manual pause** (done 2026-12-12)
+  - Build: `onInterrupted` (`rerun`, `pause`, `fail`, `final`) and `onFailure`
+    (`fail`, `pause`, `final`) on a step, with tasks declaring their own
+    answer; a `PAUSED` step state that only a person ends, by rerunning it
+    (same or changed params) or marking it succeeded or failed; a `PAUSED` run
+    status; `final` failures that a retry refuses.
+  - Teaches: the difference between "it failed" and "nobody knows", and why
+    at-least-once delivery needs a human in the loop where the receiver cannot
+    deduplicate.
+  - Done when: a write that times out is not repeated without a person saying
+    so, and that person can finish the run either way.
+
+- [ ] **C2. Exclusive runs**
+  - Build: `exclusive: { key, onOverlap: skip | queue }` on a definition; a
+    slot document with a unique key as the lock; a `SKIPPED` run status and a
+    `QUEUED` one.
+  - Teaches: mutual exclusion through a unique index, and why a lease is not
+    a lock.
+  - Done when: two overlapping `release-watcher` runs notify once.
+
+- [ ] **C3. Why a step is not running**
+  - Build: `waiting: { code, message, until }` on each unfinished step in
+    `GET /runs/:id`, worked out on read by the function admission uses.
+  - Teaches: making a scheduler's decisions observable without storing them.
+  - Done when: every unfinished step of a run says what it is waiting for.
+
+- [ ] **C4. Data-flow warnings at save time**
+  - Build: check that `steps.<id>.output...` paths exist where the task's
+    output schema names its fields. Warnings only.
+  - Teaches: static checks over schemas, and where they have to stop.
+  - Done when: a typo in an output path is reported when a workflow is saved.
+
 ## Target use cases
 
 These are the yardsticks. A stage is worth doing if it moves one of them
@@ -400,3 +444,12 @@ Several of these come back in later horizons, noted on each item.
 | 2026-10-31 | Shutdown drains: no new work, running steps get a grace period (20 seconds), then are aborted and handed straight back, using no attempt | Deploys are routine and should not look like crashes, or make anything wait out a lease |
 | 2026-10-31 | Cancelling skips what has not started and aborts what has, through a flag workers check every second; it does not run compensations | Cancel means stop. Whether to reverse finished work is a separate decision, and no use case has needed it yet |
 | 2026-10-31 | Retrying a run deletes the rows that did not succeed and lets the scheduler plan them again, for `FAILED` and `CANCELLED` runs only; idempotency keys stay the same | Planning is already idempotent, so succeeded steps and forEach items stand with no extra code. A `COMPENSATED` run has been undone, so running its tail again would act on state that is gone. An unchanged key means a step that did take effect is not done twice |
+| 2026-12-12 | A step stopped with its outcome unknown follows `onInterrupted`; one that reported an error follows `retry`, then `onFailure`. An interrupted step is paused unless it or its task says otherwise | A reported error means nothing happened. A timeout or crash means the request may have landed, and only the author knows if repeating it is safe. This changes B3, where a timeout was one more retryable error |
+| 2026-12-12 | Tasks declare `onInterrupted` on the task object, as a value or a function of the step's params as written; `http.request` reruns reads and pauses writes | It is known when the definition is compiled, so the worker needs no extra read to decide |
+| 2026-12-12 | A write with no response throws `OutcomeUnknownError` unless the request never left (connection refused, DNS) | The task's own network timeout is as unknown as the engine's, and retrying it under `retry` would be the duplicate this phase exists to stop |
+| 2026-12-12 | A worker that finds a row still `RUNNING` treats it as interrupted, even though the worker before it may have died before calling the task | It cannot tell the two apart without a write per step, and pausing a step that never ran costs a click where rerunning one that did can cost a duplicate |
+| 2026-12-12 | `PAUSED` holds no slot, lease or job, and has no time limit; the worker that pauses an abandoned row takes its fence | Nothing is running. The fence stops a stalled worker from committing over an operator's decision |
+| 2026-12-12 | Operator actions are conditional updates of the row from `PAUSED`; the scheduler derives every lifecycle event from rows, and keeps paused runs on its list | Two operators cannot both act, and a crash mid-action leaves nothing to repair. The cost is one read of each paused run per tick |
+| 2026-12-12 | A rerun with unchanged params keeps the idempotency key; changed params add a version suffix (`run:step:v2`), with a warning. Changed params are literal, apply to that row only and are schema-checked | The key identifies a request. A different request under the same key would be dropped or mixed up by a receiver that honours it |
+| 2026-12-12 | Marking a step succeeded requires an output that fits the task's output schema | Later steps read it through expressions, and a wrong shape would fail them somewhere less obvious |
+| 2026-12-12 | `final` is a flag on a failed step, carried in `StepFailed`, which `POST /runs/:id/retry` checks | Retry deletes failed rows, so the summary has to be what remembers |

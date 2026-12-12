@@ -1,8 +1,8 @@
 import axios from 'axios';
 import { Static, Type } from '@sinclair/typebox';
-import { Task, TaskContext, TerminalTaskError } from './task.interface';
+import { OutcomeUnknownError, Task, TaskContext, TerminalTaskError } from './task.interface';
 import { TaskHandler } from './task-handler.decorator';
-import { ConnectionParam, isTerminalStatus, requireUrlOrConnection, resolveTarget } from './http-connection';
+import { ConnectionParam, isTerminalStatus, mayHaveLanded, requireUrlOrConnection, resolveTarget } from './http-connection';
 
 const NotifyWebhookParamsSchema = Type.Object(
   {
@@ -23,6 +23,8 @@ export type NotifyWebhookOutput = Static<typeof NotifyWebhookOutputSchema>;
 export class NotifyWebhookTask implements Task<NotifyWebhookParams, NotifyWebhookOutput> {
   readonly paramsSchema = NotifyWebhookParamsSchema;
   readonly outputSchema = NotifyWebhookOutputSchema;
+  /** The notification may have been delivered, and not every receiver recognises a repeat */
+  readonly onInterrupted = 'pause' as const;
 
   validate(params: Record<string, unknown>): string[] {
     return requireUrlOrConnection(params);
@@ -46,6 +48,8 @@ export class NotifyWebhookTask implements Task<NotifyWebhookParams, NotifyWebhoo
     } catch (error) {
       const response = axios.isAxiosError(error) ? error.response : undefined;
       const message = `Webhook ${shown} failed: ${response ? `HTTP ${response.status}` : (error as Error).message}`;
+      // No answer at all: the notification may have been delivered all the same
+      if (!response && mayHaveLanded(error)) throw new OutcomeUnknownError(message);
       throw response && isTerminalStatus(response.status) ? new TerminalTaskError(message) : new Error(message);
     }
   }

@@ -145,7 +145,7 @@ export class Scheduler {
   private async pass(runId: string): Promise<boolean> {
     const { store } = this.deps;
     const run = await readRun(store, runId);
-    if (!run || !['RUNNING', 'COMPENSATING', 'CANCELLING'].includes(run.status) || !run.execution) return false;
+    if (!run || !['RUNNING', 'COMPENSATING', 'CANCELLING', 'PAUSED'].includes(run.status) || !run.execution) return false;
 
     let steps: Map<string, CompiledStep>;
     try {
@@ -157,6 +157,13 @@ export class Scheduler {
 
     const allRows = await store.listStepRuns(runId);
     const rows = allRows.filter(row => !row.compensation);
+    const pausedRows = rows.filter(row => row.status === 'PAUSED').map(row => row.id).sort();
+    if (run.status === 'PAUSED') {
+      // Only an operator's action on a paused step gets a paused run going again
+      if (pausedRows.join() === [...(run.pausedOn ?? [])].sort().join()) return false;
+      await appendRunEvent(store, runId, 'RunResumed', {});
+      return true;
+    }
     if (run.status === 'COMPENSATING') {
       return this.compensate(run, steps, rows, allRows.filter(row => row.compensation));
     }
@@ -171,11 +178,16 @@ export class Scheduler {
       (await this.skipAfterFailure(rows));
     if (changed) return true;
 
-    const reported = await this.report(run, steps, mine);
+    const reported = await this.report(run, steps, mine, items);
     if (reported) return true;
 
     await this.admit();
-    return this.finish(run, steps, rows, mine);
+    if (await this.finish(run, steps, rows, mine)) return true;
+
+    // Other branches carried on while a step waited for a person. Once only such steps are left, the run waits too
+    const stuck = pausedRows.length > 0 && rows.every(row => row.fanOut || isFinished(row) || row.status === 'PAUSED');
+    if (stuck) await appendRunEvent(store, runId, 'RunPaused', { rows: pausedRows });
+    return false;
   }
 
   /** A forEach step ends when its items have: with their outputs in order, or with the first failure */
@@ -194,7 +206,7 @@ export class Scheduler {
       }
       const output = failed ? undefined : await store.getItemOutputs(row.runId, row.stepId);
       let update: Partial<StepRun> = failed
-        ? { status: failed.status, error: failed.error }
+        ? { status: failed.status, error: failed.error, ...(failed.final ? { final: true } : {}), ...(failed.outcomeUnknown ? { outcomeUnknown: true } : {}) }
         : { status: 'SUCCEEDED', output, iterations: own.length };
       if (!failed && Buffer.byteLength(JSON.stringify(output) ?? '') > MAX_ROW_OUTPUT_BYTES) {
         update = { status: 'FAILED', error: `The outputs of the ${own.length} items are too large to store together` };
@@ -300,7 +312,7 @@ export class Scheduler {
   }
 
   /** Writes the timeline events the rows have moved past. Times come from the rows, so they stay accurate. */
-  private async report(run: RunSummary, steps: Map<string, CompiledStep>, mine: Map<string, StepRun>): Promise<boolean> {
+  private async report(run: RunSummary, steps: Map<string, CompiledStep>, mine: Map<string, StepRun>, items: StepRun[]): Promise<boolean> {
     const { store } = this.deps;
     let summary = run;
     let wrote = false;
@@ -314,7 +326,27 @@ export class Scheduler {
         summary = await appendRunEvent(store, run.id, 'StepStarted', { stepId, task: row.task }, new Date(row.startedAt));
         wrote = true;
       }
-      if (!isFinished(row) || !['PENDING', 'RUNNING'].includes(shown().status)) continue;
+
+      // A step waiting for a person, or back from that. One item of a forEach step is reported by its index
+      if (row.fanOut && !isFinished(row)) {
+        const paused = items.filter(item => item.stepId === stepId && item.status === 'PAUSED');
+        const known = shown().pausedItems ?? [];
+        for (const item of paused.filter(item => !known.includes(item.index))) {
+          summary = await appendRunEvent(store, run.id, 'StepPaused', { stepId, index: item.index, reason: item.pause?.reason, error: item.pause?.error }, new Date(item.pause?.at ?? Date.now()));
+          wrote = true;
+        }
+        for (const index of known.filter(index => !paused.some(item => item.index === index))) {
+          summary = await appendRunEvent(store, run.id, 'StepResumed', { stepId, index });
+          wrote = true;
+        }
+      } else if (row.status === 'PAUSED' && shown().status === 'RUNNING') {
+        summary = await appendRunEvent(store, run.id, 'StepPaused', { stepId, reason: row.pause?.reason, error: row.pause?.error }, new Date(row.pause?.at ?? Date.now()));
+        wrote = true;
+      } else if (row.status !== 'PAUSED' && !isFinished(row) && shown().status === 'PAUSED') {
+        summary = await appendRunEvent(store, run.id, 'StepResumed', { stepId });
+        wrote = true;
+      }
+      if (!isFinished(row) || !['PENDING', 'RUNNING', 'PAUSED'].includes(shown().status)) continue;
 
       const at = new Date(row.endedAt ?? Date.now());
       if (row.status === 'SUCCEEDED') {
@@ -322,11 +354,12 @@ export class Scheduler {
         summary = await appendRunEvent(store, run.id, 'StepSucceeded', { stepId, output: capOutput(output), iterations: row.iterations }, at);
       } else if (row.status === 'CANCELLED') {
         // A step that never started shows as skipped instead, and is left alone here
-        if (shown().status === 'RUNNING') summary = await appendRunEvent(store, run.id, 'StepCancelled', { stepId }, at);
+        if (shown().status !== 'PENDING') summary = await appendRunEvent(store, run.id, 'StepCancelled', { stepId }, at);
         else summary = await appendRunEvent(store, run.id, 'StepSkipped', { stepId, reason: SKIP_AFTER_CANCEL }, at);
       } else if (isFailure(row)) {
         const deadLettered = row.status === 'DEAD_LETTERED' ? true : undefined;
-        summary = await appendRunEvent(store, run.id, 'StepFailed', { stepId, error: row.error, deadLettered }, at);
+        const { final, outcomeUnknown } = row;
+        summary = await appendRunEvent(store, run.id, 'StepFailed', { stepId, error: row.error, deadLettered, final: final || undefined, outcomeUnknown: outcomeUnknown || undefined }, at);
       } else {
         summary = await appendRunEvent(store, run.id, 'StepSkipped', { stepId, reason: row.reason }, at);
       }
@@ -451,6 +484,9 @@ export class Scheduler {
         await store.updateStepRun(row.id, { status: ['RUNNING'] }, { cancelRequested: true });
       } else if (['PENDING', 'QUEUED', 'WAITING'].includes(row.status)) {
         if (await store.updateStepRun(row.id, { status: ['PENDING', 'QUEUED', 'WAITING'] }, { status: 'SKIPPED', reason: SKIP_AFTER_CANCEL })) changed = true;
+      } else if (row.status === 'PAUSED') {
+        // It did start, so it ends as cancelled; whether its effect happened stays unknown
+        if (await store.updateStepRun(row.id, { status: ['PAUSED'] }, { status: 'CANCELLED', pause: null, endedAt: new Date() })) changed = true;
       }
     }
     if (await this.finishFanOuts(mine, items)) changed = true;
@@ -459,7 +495,7 @@ export class Scheduler {
       await store.insertStepRuns(missing.map(({ step }) => newStepRun({ runId: run.id, stepId: step.id, task: step.task, workflow: run.name, status: 'SKIPPED', reason: SKIP_AFTER_CANCEL })));
       changed = true;
     }
-    if (changed || (await this.report(run, steps, mine))) return true;
+    if (changed || (await this.report(run, steps, mine, items))) return true;
     if (rows.every(isFinished)) await this.endRun(run.id, 'RunCancelled', {});
     return false;
   }

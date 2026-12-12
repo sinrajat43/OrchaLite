@@ -25,6 +25,7 @@ export type FilterParams = Static<typeof FilterParamsSchema>;
 export class FilterTask implements Task<FilterParams, unknown[]> {
   readonly paramsSchema = FilterParamsSchema;
   readonly outputSchema = Type.Array(Type.Unknown());
+  readonly onInterrupted = 'rerun' as const;
 
   validate(params: Record<string, unknown>): string[] {
     const { where } = params;

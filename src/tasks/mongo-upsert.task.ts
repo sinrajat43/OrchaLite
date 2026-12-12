@@ -31,6 +31,8 @@ export type MongoUpsertOutput = Static<typeof MongoUpsertOutputSchema>;
 export class MongoUpsertTask implements Task<MongoUpsertParams, MongoUpsertOutput> {
   readonly paramsSchema = MongoUpsertParamsSchema;
   readonly outputSchema = MongoUpsertOutputSchema;
+  /** Writing the same document again changes nothing */
+  readonly onInterrupted = 'rerun' as const;
 
   async execute({ params }: TaskContext<MongoUpsertParams>): Promise<MongoUpsertOutput> {
     const { db } = mongoose.connection;

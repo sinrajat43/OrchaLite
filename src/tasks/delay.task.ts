@@ -13,6 +13,7 @@ const DelayOutputSchema = Type.Object({ waitedMs: Type.Integer() });
 export class DelayTask implements Task<DelayParams, Static<typeof DelayOutputSchema>> {
   readonly paramsSchema = DelayParamsSchema;
   readonly outputSchema = DelayOutputSchema;
+  readonly onInterrupted = 'rerun' as const;
 
   async execute({ params, resumed }: TaskContext<DelayParams>): Promise<{ waitedMs: number }> {
     if (!resumed) throw new SuspendTask(params.ms);

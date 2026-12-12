@@ -1,7 +1,7 @@
 import { RunEvent, RunStatus, RunSummary, WorkflowRef } from './run.types';
 
 export interface StepOutcome {
-  status: 'pending' | 'running' | 'succeeded' | 'failed' | 'dead_lettered' | 'skipped' | 'cancelled';
+  status: 'pending' | 'running' | 'paused' | 'succeeded' | 'failed' | 'dead_lettered' | 'skipped' | 'cancelled';
   output?: unknown;
   iterations?: number;
   reason?: string;
@@ -10,6 +10,13 @@ export interface StepOutcome {
   retries?: number;
   compensation?: string;
   compensationError?: string;
+  /** Why the step is waiting for a person */
+  pause?: { reason: string; error: string };
+  /** forEach steps: the items waiting for a person */
+  pausedItems?: number[];
+  /** A failure the run cannot be retried past */
+  final?: boolean;
+  outcomeUnknown?: boolean;
 }
 
 /** A run as its caller wants to read it: status plus what each step produced */
@@ -44,6 +51,10 @@ export function toRunResult(run: RunSummary, events: RunEvent[], rowOutputs: Rec
     if (step.retries) outcome.retries = step.retries;
     if (step.compensation) outcome.compensation = step.compensation.toLowerCase();
     if (step.compensationError) outcome.compensationError = step.compensationError;
+    if (step.pause) outcome.pause = step.pause;
+    if (step.pausedItems?.length) outcome.pausedItems = step.pausedItems;
+    if (step.final) outcome.final = true;
+    if (step.outcomeUnknown) outcome.outcomeUnknown = true;
     return [step.id, outcome];
   });
   return {

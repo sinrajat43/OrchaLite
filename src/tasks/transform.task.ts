@@ -16,6 +16,7 @@ export type TransformParams = Static<typeof TransformParamsSchema>;
 export class TransformTask implements Task<TransformParams, unknown> {
   readonly paramsSchema = TransformParamsSchema;
   readonly outputSchema = Type.Unknown();
+  readonly onInterrupted = 'rerun' as const;
 
   async execute({ params }: TaskContext<TransformParams>): Promise<unknown> {
     return params.value;

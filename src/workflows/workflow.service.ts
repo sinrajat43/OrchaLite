@@ -105,7 +105,8 @@ export class WorkflowService {
   async respond(accepted: AcceptedRun, wait: string | undefined, response: Response): Promise<AcceptedRun | RunResult> {
     if (wait !== 'true') return accepted;
     const result = await this.waitForResult(accepted.runId);
-    if (!result) return accepted;
+    // Still going, or paused for a person: the caller follows it by its id from here
+    if (!result) return { ...accepted, status: (await this.runs.getRun(accepted.runId))?.status ?? accepted.status };
     if (result.status !== 'SUCCEEDED') {
       throw new InternalServerErrorException({
         message: result.error,
@@ -135,13 +136,15 @@ export class WorkflowService {
    * Runs a failed or cancelled run again from where it stopped: what succeeded
    * stands, keeping its outputs, and everything else gets a new go.
    * @throws NotFoundException if there is no such run
-   * @throws ConflictException unless it ended as FAILED or CANCELLED
+   * @throws ConflictException unless it ended as FAILED or CANCELLED, or if a step failed as final
    */
   async retry(runId: string): Promise<AcceptedRun> {
     const run = await this.requireRun(runId);
     if (run.status !== 'FAILED' && run.status !== 'CANCELLED') {
       throw new ConflictException(`A ${run.status} run cannot be retried`);
     }
+    const final = run.steps.find(step => step.final);
+    if (final) throw new ConflictException(`Step "${final.id}" failed as final, so this run cannot be retried; start a new run instead`);
     // Rows first: if this dies before the event, the run is still ended, and retrying again works
     await this.runs.deleteUnfinishedWork(runId);
     const summary = await this.transition(runId, 'RunRetried', 'retry');
@@ -172,6 +175,8 @@ export class WorkflowService {
       if (run && isTerminal(run.status)) {
         return toRunResult(run, await this.runs.getEvents(runId), await this.runs.getStepOutputs(runId));
       }
+      // Nothing will change until a person acts, so there is nothing to wait for
+      if (run?.status === 'PAUSED') return null;
       await new Promise(resolve => setTimeout(resolve, WAIT_POLL_MS));
     }
     return null;
