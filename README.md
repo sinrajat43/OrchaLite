@@ -287,6 +287,24 @@ instead of starting another. Reusing a key for a different request is a `409`.
 | `when`, `forEach` | Run the step conditionally, or once per item |
 | `concurrency` | On a `forEach` step: items in flight at once. On a definition: steps in flight across all its runs |
 
+### One run at a time
+
+A definition can stop its runs from overlapping. It is off by default.
+
+```json
+{ "name": "release-watcher", "exclusive": { "key": "{{ input.repo }}", "onOverlap": "skip" }, "steps": [] }
+```
+
+| Field | Means |
+| --- | --- |
+| `key` | One run at a time per workflow name and key. It can read `input` only. Without it, every run of the workflow shares one slot |
+| `onOverlap` | `skip`: a run that finds another going ends at once as `SKIPPED`, with no steps run. `queue`: it waits as `QUEUED` and runs get their turn oldest first |
+
+A run that is waiting or was skipped names the run holding the slot in
+`blockedBy`. A paused run keeps its slot, so runs behind it wait until someone
+deals with the paused step. Retrying a failed run needs the slot again, and is
+refused with `409` while another run holds it.
+
 ### Stored workflows
 
 | Endpoint | Does |
@@ -312,10 +330,10 @@ Every run the engine accepts is recorded in MongoDB: an append-only timeline in
 | Endpoint | Does |
 | --- | --- |
 | `GET /runs?status=FAILED&name=...&limit=20&before=<runId>` | Run summaries, newest first; `before` pages to older runs |
-| `GET /runs/:id` | One run: status, input, the stored workflow version if any, and each step's status, timing, retries, error or skip reason |
+| `GET /runs/:id` | One run: status, input, the stored workflow version if any, the run it is waiting for (`blockedBy`), and each step's status, timing, retries, error or skip reason |
 | `GET /runs/:id/result` | The run's status and each step's full output |
 | `GET /runs/:id/events` | The full timeline (outputs over 256 KB appear as a preview) |
-| `POST /runs/:id/cancel` | Skips what has not started and aborts what has; the run ends `CANCELLED`. Finished steps are not undone |
+| `POST /runs/:id/cancel` | Skips what has not started and aborts what has; the run ends `CANCELLED`. Finished steps are not undone. A `QUEUED` or `PAUSED` run can be cancelled too |
 | `POST /runs/:id/retry` | Runs a `FAILED` or `CANCELLED` run again from where it stopped; what succeeded stands. Refused with `409` if a step failed as `final` |
 | `GET /dead-letters` | Steps the engine gave up on, and why |
 | `GET /paused`, `GET /runs/:id/paused` | Steps waiting for a person, with why, the params a rerun would send and its idempotency key |

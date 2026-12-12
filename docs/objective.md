@@ -101,7 +101,7 @@ part by hand and understanding why those tools are designed the way they are.
 ## Where the project is today
 
 As of 2026-12-12, phases A and B are done and merged, and phase C is under way
-(C1 done). See [engine-design.md](engine-design.md) for how the
+(C1 and C2 done). See [engine-design.md](engine-design.md) for how the
 durable engine works.
 
 - Workflows are JSON definitions with declared `input`, `{{ }}` JSONata
@@ -122,6 +122,8 @@ durable engine works.
 - A step that is stopped with its outcome unknown is rerun, paused or failed
   as it or its task says, and a paused step waits for a person to rerun it or
   say how it ended.
+- A workflow can be `exclusive`, so its runs do not overlap: an extra run is
+  skipped or queued, per key.
 - Cron and signed webhook triggers start runs, and run events are published
   through an outbox.
 - Logs, traces and metrics cover every attempt, and runs can be cancelled or
@@ -134,8 +136,7 @@ Known limits, none blocking horizon 1:
 - Triggers have an API only; neither UI page manages them yet.
 - Each pass of the scheduler reads all of a run's rows, so very large fan-outs
   spend most of their time in scheduling.
-- A workflow's `concurrency` limits steps in flight, not overlapping runs (C2).
-- The scheduler visits paused runs on every tick, reading their rows.
+- Queued and paused runs are read by the scheduler on every tick.
 - The canvas builder does not show paused steps or edit `onInterrupted` and
   `onFailure`; the classic page does.
 - Idempotency keys never expire.
@@ -311,7 +312,7 @@ before horizon 2, so that horizon 2 ports a finished state machine.
   - Done when: a write that times out is not repeated without a person saying
     so, and that person can finish the run either way.
 
-- [ ] **C2. Exclusive runs**
+- [x] **C2. Exclusive runs** (done 2026-12-12)
   - Build: `exclusive: { key, onOverlap: skip | queue }` on a definition; a
     slot document with a unique key as the lock; a `SKIPPED` run status and a
     `QUEUED` one.
@@ -453,3 +454,9 @@ Several of these come back in later horizons, noted on each item.
 | 2026-12-12 | A rerun with unchanged params keeps the idempotency key; changed params add a version suffix (`run:step:v2`), with a warning. Changed params are literal, apply to that row only and are schema-checked | The key identifies a request. A different request under the same key would be dropped or mixed up by a receiver that honours it |
 | 2026-12-12 | Marking a step succeeded requires an output that fits the task's output schema | Later steps read it through expressions, and a wrong shape would fail them somewhere less obvious |
 | 2026-12-12 | `final` is a flag on a failed step, carried in `StepFailed`, which `POST /runs/:id/retry` checks | Retry deletes failed rows, so the summary has to be what remembers |
+| 2026-12-12 | `exclusive: { key, onOverlap: skip or queue }` on a definition allows one run at a time per name and key, and is off by default. There is no numeric limit and no `cancel` policy | Only the author knows whether overlap is safe. One at a time is what the use cases need, and `cancel` is the only policy that interrupts running work |
+| 2026-12-12 | The lock is a `run_slots` document with the slot as its `_id`, not the leader lease | A lease can briefly have two holders. A unique index cannot |
+| 2026-12-12 | The API records an exclusive run as `QUEUED` with its slot resolved from input; the scheduler takes the slot before planning steps, and frees it after the run's last event | The scheduler stays the one author of lifecycle events. Releasing after the event means a crash in between leaves a slot held by an ended run, which the next run to want it detects and frees |
+| 2026-12-12 | The key can read `input` only, and must resolve to text, a number or a boolean of at most 200 characters | It is worked out before any step runs, and it becomes a document id |
+| 2026-12-12 | Queued runs go oldest first by run id; a `skip` run that finds the slot free takes it without checking the queue | Run ids sort by start time. The two policies only mix across versions of one workflow, where strict order matters little |
+| 2026-12-12 | A retried run of an exclusive workflow queues for its slot and is never skipped; the API refuses the retry with `409` while another run holds the slot | It has finished steps to keep. The check and the retry are not atomic, so the queue is what makes the race safe |

@@ -5,6 +5,7 @@ import { CompiledStep } from '../orchestrator/workflow-definition';
 import { capOutput, appendRunEvent, readRun } from '../runs/run-recorder';
 import { DuplicateEventError, RunStore } from '../runs/run-store';
 import { IllegalTransitionError } from '../runs/run-projection';
+import { isTerminal } from '../runs/run-result';
 import { RunEventType, RunSummary } from '../runs/run.types';
 import { noTelemetry, Telemetry } from '../telemetry/telemetry';
 import { CompiledRuns } from './compiled-runs';
@@ -145,7 +146,8 @@ export class Scheduler {
   private async pass(runId: string): Promise<boolean> {
     const { store } = this.deps;
     const run = await readRun(store, runId);
-    if (!run || !['RUNNING', 'COMPENSATING', 'CANCELLING', 'PAUSED'].includes(run.status) || !run.execution) return false;
+    if (!run || !['RUNNING', 'COMPENSATING', 'CANCELLING', 'PAUSED', 'QUEUED'].includes(run.status) || !run.execution) return false;
+    if (run.status === 'QUEUED') return this.takeTurn(run);
 
     let steps: Map<string, CompiledStep>;
     try {
@@ -188,6 +190,47 @@ export class Scheduler {
     const stuck = pausedRows.length > 0 && rows.every(row => row.fanOut || isFinished(row) || row.status === 'PAUSED');
     if (stuck) await appendRunEvent(store, runId, 'RunPaused', { rows: pausedRows });
     return false;
+  }
+
+  /**
+   * A run of an exclusive workflow, before it starts: it takes its slot, waits
+   * for it, or gives way. The slot is a document with a unique key, so however
+   * many schedulers try, one run gets in. Nothing here is trusted to the leader
+   * lease, which two schedulers can hold for a moment.
+   * @returns true if another pass may get further
+   */
+  private async takeTurn(run: RunSummary): Promise<boolean> {
+    const { store } = this.deps;
+    const { slot, onOverlap } = run.exclusive;
+    const holder = await store.getSlotHolder(slot);
+
+    // Taken on an earlier pass; a crash between the two writes lands here again
+    if (holder === run.id) {
+      await appendRunEvent(store, run.id, 'RunAdmitted', {});
+      return true;
+    }
+    // A run that was retried has work to keep, so it waits its turn whatever the policy
+    const waits = onOverlap === 'queue' || (run.retries ?? 0) > 0;
+
+    if (holder) {
+      const other = await readRun(store, holder);
+      if (!other || isTerminal(other.status)) {
+        // It ended, and whoever ended it died before letting go
+        await store.releaseSlot(slot, holder);
+        return true;
+      }
+      if (!waits) {
+        await this.endRun(run.id, 'RunSkipped', { blockedBy: holder });
+        return false;
+      }
+      if (run.blockedBy !== holder) await appendRunEvent(store, run.id, 'RunBlocked', { blockedBy: holder });
+      return false;
+    }
+
+    // Free: those that wait go oldest first
+    if (waits && (await store.oldestQueuedRun(slot)) !== run.id) return false;
+    await store.takeSlot(slot, run.id);
+    return true;
   }
 
   /** A forEach step ends when its items have: with their outputs in order, or with the first failure */
@@ -467,8 +510,14 @@ export class Scheduler {
 
   /** Records that a run ended, and reports it */
   private async endRun(runId: string, type: RunEventType, data: Record<string, unknown>): Promise<void> {
-    const ended = await appendRunEvent(this.deps.store, runId, type, data);
+    const { store } = this.deps;
+    const ended = await appendRunEvent(store, runId, type, data);
     (this.deps.telemetry ?? noTelemetry).runEnded({ ...ended, runId });
+    if (!ended.exclusive || type === 'RunSkipped') return;
+    // After the event: if this dies in between, the next run to want the slot finds its holder ended and frees it
+    await store.releaseSlot(ended.exclusive.slot, runId);
+    const next = await store.oldestQueuedRun(ended.exclusive.slot);
+    if (next) void this.advance(next);
   }
 
   /**

@@ -58,6 +58,9 @@ const RunSummarySchema = new Schema(
     failedStepId: String,
     error: String,
     pausedOn: Schema.Types.Mixed,
+    exclusive: Schema.Types.Mixed,
+    blockedBy: String,
+    retries: Number,
     steps: [StepSummarySchema],
     lastSeq: Number,
   },
@@ -66,6 +69,8 @@ const RunSummarySchema = new Schema(
 // Run ids are ObjectId hex strings, so sorting by _id sorts by start time
 RunSummarySchema.index({ status: 1, _id: -1 });
 RunSummarySchema.index({ name: 1, _id: -1 });
+// Finds who is next in line for a slot; only runs of exclusive workflows are in it
+RunSummarySchema.index({ 'exclusive.slot': 1, status: 1, _id: 1 }, { name: 'slot_queue', partialFilterExpression: { 'exclusive.slot': { $exists: true } } });
 
 const StepRunSchema = new Schema(
   {
@@ -113,6 +118,9 @@ const RunRequestSchema = new Schema(
   { versionKey: false }
 );
 
+// The lock that keeps runs of an exclusive workflow from overlapping: the unique _id lets one run in
+const RunSlotSchema = new Schema({ _id: { type: String }, runId: String, takenAt: Date }, { versionKey: false });
+
 const RunEventModel: Model<any> = models.RunEvent ?? model('RunEvent', RunEventSchema, 'run_events');
 const RunSummaryModel: Model<any> = models.RunSummary ?? model('RunSummary', RunSummarySchema, 'workflow_runs');
 
@@ -120,8 +128,10 @@ const StepRunModel: Model<any> = models.StepRun ?? model('StepRun', StepRunSchem
 
 const RunRequestModel: Model<any> = models.RunRequest ?? model('RunRequest', RunRequestSchema, 'run_requests');
 
+const RunSlotModel: Model<any> = models.RunSlot ?? model('RunSlot', RunSlotSchema, 'run_slots');
+
 // A paused run does no work, but the scheduler still watches it for an operator's action
-const ACTIVE_RUN_STATUSES = ['RUNNING', 'COMPENSATING', 'CANCELLING', 'PAUSED'];
+const ACTIVE_RUN_STATUSES = ['RUNNING', 'COMPENSATING', 'CANCELLING', 'PAUSED', 'QUEUED'];
 
 const toRow = ({ _id, ...row }: any): StepRun => ({ id: _id, ...row });
 const toEvent = ({ _id, published, ...event }: any): RunEvent => event;
@@ -273,6 +283,34 @@ export class MongoRunStore implements RunStore {
 
   countPausedSteps(): Promise<number> {
     return StepRunModel.countDocuments({ status: 'PAUSED' });
+  }
+
+  async getSlotHolder(slot: string): Promise<string | null> {
+    const held: any = await RunSlotModel.findById(slot).lean();
+    return held?.runId ?? null;
+  }
+
+  async takeSlot(slot: string, runId: string): Promise<string> {
+    for (;;) {
+      try {
+        await RunSlotModel.create({ _id: slot, runId, takenAt: new Date() });
+        return runId;
+      } catch (error) {
+        if ((error as any)?.code !== 11000) throw error;
+      }
+      // Someone has it, unless they let go between the insert and this read
+      const holder = await this.getSlotHolder(slot);
+      if (holder) return holder;
+    }
+  }
+
+  async releaseSlot(slot: string, runId: string): Promise<void> {
+    await RunSlotModel.deleteOne({ _id: slot, runId });
+  }
+
+  async oldestQueuedRun(slot: string): Promise<string | null> {
+    const next: any = await RunSummaryModel.findOne({ 'exclusive.slot': slot, status: 'QUEUED' }, { _id: 1 }).sort({ _id: 1 }).lean();
+    return next?._id ?? null;
   }
 
   async claimRunRequest(request: RunRequest): Promise<RunRequest> {

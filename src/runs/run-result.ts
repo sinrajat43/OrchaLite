@@ -26,10 +26,12 @@ export interface RunResult {
   workflow?: WorkflowRef;
   failedStepId?: string;
   error?: string;
+  /** The run this one is waiting for, or gave way to */
+  blockedBy?: string;
   steps: Record<string, StepOutcome>;
 }
 
-const TERMINAL: RunStatus[] = ['SUCCEEDED', 'FAILED', 'ABANDONED', 'COMPENSATED', 'COMPENSATION_FAILED', 'CANCELLED'];
+const TERMINAL: RunStatus[] = ['SUCCEEDED', 'FAILED', 'ABANDONED', 'COMPENSATED', 'COMPENSATION_FAILED', 'CANCELLED', 'SKIPPED'];
 
 export const isTerminal = (status: RunStatus): boolean => TERMINAL.includes(status);
 
@@ -63,6 +65,7 @@ export function toRunResult(run: RunSummary, events: RunEvent[], rowOutputs: Rec
     ...(run.workflow ? { workflow: run.workflow } : {}),
     ...(run.failedStepId ? { failedStepId: run.failedStepId } : {}),
     ...(run.error ? { error: run.error } : {}),
+    ...(run.blockedBy ? { blockedBy: run.blockedBy } : {}),
     steps: Object.fromEntries(steps),
   };
 }

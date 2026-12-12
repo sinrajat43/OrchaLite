@@ -4,7 +4,7 @@ import { Response } from 'express';
 import { Types } from 'mongoose';
 import { EngineSignals } from '../engine/engine-signals';
 import { TaskRegistry } from '../orchestrator/task-registry.service';
-import { checkRun, RunInputError, validateWorkflow, WorkflowDefinition, WorkflowDefinitionError } from '../orchestrator/workflow-definition';
+import { compileRun, exclusiveSlot, RunInputError, validateWorkflow, WorkflowDefinition, WorkflowDefinitionError } from '../orchestrator/workflow-definition';
 import { IllegalTransitionError } from '../runs/run-projection';
 import { appendRunEvent } from '../runs/run-recorder';
 import { isTerminal, RunResult, toRunResult } from '../runs/run-result';
@@ -27,7 +27,7 @@ export function toHttpError(error: unknown): unknown {
 /** What accepting a run returns, before any step has run */
 export interface AcceptedRun {
   runId: string;
-  /** RUNNING, unless a repeated request found a run that has already ended */
+  /** RUNNING, or QUEUED for an exclusive workflow, unless a repeated request found a run that has moved on */
   status: RunStatus;
   workflow?: WorkflowRef;
 }
@@ -67,11 +67,16 @@ export class WorkflowService {
    */
   async start(definition: WorkflowDefinition, runInput?: Record<string, unknown>, workflow?: WorkflowRef, idempotencyKey?: string): Promise<AcceptedRun> {
     let input: Record<string, unknown>;
+    let slot: string | undefined;
     try {
-      input = checkRun(definition, this.tasks, runInput);
+      const checked = compileRun(definition, this.tasks, runInput);
+      input = checked.input;
+      slot = await exclusiveSlot(checked.compiled, input);
     } catch (error) {
       throw toHttpError(error);
     }
+    // Only recorded here. Taking the slot is the scheduler's job, so it stays the one author of a run's lifecycle
+    const exclusive = slot === undefined ? undefined : { slot, onOverlap: definition.exclusive.onOverlap };
 
     let runId = new Types.ObjectId().toHexString();
     if (idempotencyKey) {
@@ -87,13 +92,13 @@ export class WorkflowService {
     }
 
     try {
-      await appendRunEvent(this.runs, runId, 'RunStarted', { definition: plain(definition), input, workflow, execution: 'queue' });
+      await appendRunEvent(this.runs, runId, 'RunStarted', { definition: plain(definition), input, workflow, execution: 'queue', exclusive });
     } catch (error) {
       // A concurrent repeat of this request got there first, which is the same run
       if (!idempotencyKey || !(error instanceof IllegalTransitionError)) throw error;
     }
     this.signals.runChanged(runId);
-    return { runId, status: 'RUNNING', ...(workflow ? { workflow } : {}) };
+    return { runId, status: exclusive ? 'QUEUED' : 'RUNNING', ...(workflow ? { workflow } : {}) };
   }
 
   /**
@@ -107,6 +112,11 @@ export class WorkflowService {
     const result = await this.waitForResult(accepted.runId);
     // Still going, or paused for a person: the caller follows it by its id from here
     if (!result) return { ...accepted, status: (await this.runs.getRun(accepted.runId))?.status ?? accepted.status };
+    // Not a failure: the run gave way to another that was already going
+    if (result.status === 'SKIPPED') {
+      response.status(200);
+      return result;
+    }
     if (result.status !== 'SUCCEEDED') {
       throw new InternalServerErrorException({
         message: result.error,
@@ -136,7 +146,7 @@ export class WorkflowService {
    * Runs a failed or cancelled run again from where it stopped: what succeeded
    * stands, keeping its outputs, and everything else gets a new go.
    * @throws NotFoundException if there is no such run
-   * @throws ConflictException unless it ended as FAILED or CANCELLED, or if a step failed as final
+   * @throws ConflictException unless it ended as FAILED or CANCELLED, or if a step failed as final, or another run holds its slot
    */
   async retry(runId: string): Promise<AcceptedRun> {
     const run = await this.requireRun(runId);
@@ -145,6 +155,13 @@ export class WorkflowService {
     }
     const final = run.steps.find(step => step.final);
     if (final) throw new ConflictException(`Step "${final.id}" failed as final, so this run cannot be retried; start a new run instead`);
+    if (run.exclusive) {
+      const holder = await this.runs.getSlotHolder(run.exclusive.slot);
+      const other = holder && holder !== runId ? await this.runs.getRun(holder) : null;
+      if (other && !isTerminal(other.status)) {
+        throw new ConflictException(`Run ${holder} is ${other.status.toLowerCase()} and holds this workflow's slot ("${run.exclusive.slot}"); retry once it has ended`);
+      }
+    }
     // Rows first: if this dies before the event, the run is still ended, and retrying again works
     await this.runs.deleteUnfinishedWork(runId);
     const summary = await this.transition(runId, 'RunRetried', 'retry');

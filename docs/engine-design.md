@@ -181,6 +181,49 @@ The scheduler stays the only author of lifecycle events: it derives
 paused run stays on its list, so a crash between an operator's row update and
 anything else costs nothing.
 
+## One run at a time
+
+A workflow's `concurrency` limits steps, not runs, and cron fires on time
+whether or not the last run has finished. Two overlapping `release-watcher`
+runs would both read the stored version, and both notify. Idempotency keys do
+not help, because each run has its own.
+
+`exclusive: { key, onOverlap }` on a definition allows one run at a time per
+workflow name and key. It is opt-in, because only the author knows whether
+overlap is safe.
+
+```mermaid
+stateDiagram-v2
+    [*] --> QUEUED: RunStarted, exclusive
+    QUEUED --> RUNNING: slot taken (RunAdmitted)
+    QUEUED --> QUEUED: slot held, onOverlap queue (RunBlocked)
+    QUEUED --> SKIPPED: slot held, onOverlap skip (RunSkipped)
+    QUEUED --> CANCELLING: cancelled while waiting
+    RUNNING --> [*]: run ends, slot released
+```
+
+The lock is a document in `run_slots` whose `_id` is the slot, so the unique
+index decides who gets in, however many schedulers try. The leader lease is not
+used for this: two schedulers can hold it for a moment, and a lock that is
+sometimes held twice is not a lock.
+
+The API only records the run, with its slot resolved from the input. The
+scheduler takes the slot before it plans any step, so it stays the only author
+of lifecycle events.
+
+| Case | What happens |
+| --- | --- |
+| Slot free | Runs that wait take it oldest first; a `skip` run takes it at once |
+| Slot held, `skip` | The run ends `SKIPPED` with no steps, naming the holder |
+| Slot held, `queue` | The run stays `QUEUED` and records who it waits for, once per holder |
+| Scheduler dies after taking the slot | The next pass finds the run holds it already, and admits it |
+| Scheduler dies after ending a run, before releasing | The next run to want the slot finds its holder ended, and frees it |
+| The holder is paused | It keeps the slot. Runs behind it wait, and show which run blocks them |
+| A failed run is retried | It needs the slot again: `409` if another run holds it, otherwise it queues. A retried run is never skipped, since it has work to keep |
+
+`cancel` as an overlap policy is left out until a workflow needs it, because it
+is the only one that interrupts running work.
+
 ## Failure and rollback
 
 ```mermaid

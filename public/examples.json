@@ -85,6 +85,10 @@
           "default": "http://localhost:3000/inbox/releases"
         }
       },
+      "exclusive": {
+        "key": "{{ input.repo }}",
+        "onOverlap": "skip"
+      },
       "steps": [
         {
           "id": "latest",

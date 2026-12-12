@@ -1,6 +1,6 @@
 import { IsString, IsArray, IsOptional, ValidateNested, ArrayMinSize, IsNotEmpty, IsObject, IsDefined, Matches, IsInt, IsIn, Min, MaxLength, Allow } from 'class-validator';
 import { Type } from 'class-transformer';
-import { Compensation, RetryPolicy } from '../../orchestrator/workflow-definition';
+import { Compensation, Exclusive, RetryPolicy } from '../../orchestrator/workflow-definition';
 import { FAILURE_POLICIES, FailurePolicy, INTERRUPT_POLICIES, InterruptPolicy } from '../../tasks/task.interface';
 
 export class WorkflowStepDto {
@@ -73,6 +73,11 @@ export class WorkflowDefinitionDto {
   @IsInt()
   @Min(1)
   concurrency?: number;
+
+  /** Checked in full with the rest of the definition */
+  @IsOptional()
+  @IsObject()
+  exclusive?: Exclusive;
 
   @IsArray()
   @ValidateNested({ each: true })

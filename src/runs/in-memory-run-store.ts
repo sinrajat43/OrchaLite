@@ -12,6 +12,7 @@ export class InMemoryRunStore implements RunStore {
   private readonly stepRuns = new Map<string, StepRun>();
   private readonly requests = new Map<string, RunRequest>();
   private readonly published = new Set<string>();
+  private readonly slots = new Map<string, string>();
 
   async appendEvent(event: RunEvent): Promise<void> {
     if (this.events.some(e => e.runId === event.runId && e.seq === event.seq)) {
@@ -47,7 +48,7 @@ export class InMemoryRunStore implements RunStore {
   }
 
   async findRunning(): Promise<RunSummary[]> {
-    return [...this.runs.values()].filter(run => ['RUNNING', 'COMPENSATING', 'CANCELLING', 'PAUSED'].includes(run.status)).map(run => structuredClone(run));
+    return [...this.runs.values()].filter(run => ['RUNNING', 'COMPENSATING', 'CANCELLING', 'PAUSED', 'QUEUED'].includes(run.status)).map(run => structuredClone(run));
   }
 
   async insertStepRuns(rows: StepRun[]): Promise<void> {
@@ -149,6 +150,24 @@ export class InMemoryRunStore implements RunStore {
 
   async countPausedSteps(): Promise<number> {
     return [...this.stepRuns.values()].filter(row => row.status === 'PAUSED').length;
+  }
+
+  async getSlotHolder(slot: string): Promise<string | null> {
+    return this.slots.get(slot) ?? null;
+  }
+
+  async takeSlot(slot: string, runId: string): Promise<string> {
+    if (!this.slots.has(slot)) this.slots.set(slot, runId);
+    return this.slots.get(slot);
+  }
+
+  async releaseSlot(slot: string, runId: string): Promise<void> {
+    if (this.slots.get(slot) === runId) this.slots.delete(slot);
+  }
+
+  async oldestQueuedRun(slot: string): Promise<string | null> {
+    const waiting = [...this.runs.values()].filter(run => run.status === 'QUEUED' && run.exclusive?.slot === slot).map(run => run.id);
+    return waiting.sort()[0] ?? null;
   }
 
   async claimRunRequest(request: RunRequest): Promise<RunRequest> {

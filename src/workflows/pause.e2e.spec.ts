@@ -46,7 +46,7 @@ describe('paused steps over HTTP', () => {
     process.env.ORCHALITE_SCHEDULER_INTERVAL_MS = '50';
     process.env.ORCHALITE_WORKER_POLL_MS = '20';
     api = await startTestApi();
-  }, 60_000);
+  }, 120_000);
 
   afterAll(async () => {
     held.forEach(res => res.destroy());

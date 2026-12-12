@@ -1,4 +1,4 @@
-export const RUN_STATUSES = ['RUNNING', 'SUCCEEDED', 'FAILED', 'ABANDONED', 'COMPENSATING', 'COMPENSATED', 'COMPENSATION_FAILED', 'CANCELLING', 'CANCELLED', 'PAUSED'] as const;
+export const RUN_STATUSES = ['RUNNING', 'SUCCEEDED', 'FAILED', 'ABANDONED', 'COMPENSATING', 'COMPENSATED', 'COMPENSATION_FAILED', 'CANCELLING', 'CANCELLED', 'PAUSED', 'QUEUED', 'SKIPPED'] as const;
 export type RunStatus = typeof RUN_STATUSES[number];
 
 export type StepStatus = 'PENDING' | 'RUNNING' | 'PAUSED' | 'SUCCEEDED' | 'FAILED' | 'DEAD_LETTERED' | 'SKIPPED' | 'CANCELLED';
@@ -27,7 +27,10 @@ export type RunEventType =
   | 'StepResumed'
   | 'StepResolved'
   | 'RunPaused'
-  | 'RunResumed';
+  | 'RunResumed'
+  | 'RunBlocked'
+  | 'RunAdmitted'
+  | 'RunSkipped';
 
 /**
  * One immutable entry in a run's timeline. Events are the source of truth;
@@ -87,7 +90,7 @@ export interface RunSummary {
   endedAt?: Date;
   durationMs?: number;
   /** Snapshot of the workflow as it ran */
-  definition: { name: string; input?: Record<string, unknown>; concurrency?: number; steps: any[] };
+  definition: { name: string; input?: Record<string, unknown>; concurrency?: number; exclusive?: { key?: string; onOverlap: 'skip' | 'queue' }; steps: any[] };
   /** Run input, with defaults filled in */
   input?: Record<string, unknown>;
   /** Set when the run came from a stored workflow */
@@ -96,6 +99,12 @@ export interface RunSummary {
   execution?: 'queue';
   failedStepId?: string;
   error?: string;
+  /** Set on a run of an exclusive workflow: the slot it must hold while it runs, and what it does if another run has it */
+  exclusive?: { slot: string; onOverlap: 'skip' | 'queue' };
+  /** Times the run was retried after it ended */
+  retries?: number;
+  /** The run holding the slot: while QUEUED, the one this run waits for; on a SKIPPED run, the one it gave way to */
+  blockedBy?: string;
   /** Set while PAUSED: the step rows the run is waiting on a person for */
   pausedOn?: string[];
   steps: StepSummary[];

@@ -8,7 +8,10 @@ const RUN_TRANSITIONS: Partial<Record<RunEventType, RunStatus[]>> = {
   RunCompensating: ['RUNNING'],
   RunCompensated: ['COMPENSATING'],
   RunCompensationFailed: ['COMPENSATING'],
-  RunCancelling: ['RUNNING', 'PAUSED'],
+  RunCancelling: ['RUNNING', 'PAUSED', 'QUEUED'],
+  RunBlocked: ['QUEUED'],
+  RunAdmitted: ['QUEUED'],
+  RunSkipped: ['QUEUED'],
   RunPaused: ['RUNNING'],
   RunResumed: ['PAUSED'],
   RunCancelled: ['CANCELLING'],
@@ -33,6 +36,7 @@ const RUN_ENDINGS: Partial<Record<RunEventType, RunStatus>> = {
   RunCompensated: 'COMPENSATED',
   RunCompensationFailed: 'COMPENSATION_FAILED',
   RunCancelled: 'CANCELLED',
+  RunSkipped: 'SKIPPED',
 };
 
 /**
@@ -56,16 +60,18 @@ const msBetween = (from: Date | undefined, to: Date): number | undefined =>
 export function applyEvent(summary: RunSummary | null, event: RunEvent): RunSummary {
   if (event.type === 'RunStarted') {
     if (summary) throw new IllegalTransitionError(event, summary.status);
-    const { definition, input, workflow, execution } = event.data;
+    const { definition, input, workflow, execution, exclusive } = event.data;
     return {
       id: event.runId,
       name: definition.name,
-      status: 'RUNNING',
+      // An exclusive run does nothing until the scheduler has given it its slot
+      status: exclusive ? 'QUEUED' : 'RUNNING',
       startedAt: event.at,
       definition,
       ...(input ? { input } : {}),
       ...(workflow ? { workflow } : {}),
       ...(execution ? { execution } : {}),
+      ...(exclusive ? { exclusive } : {}),
       steps: definition.steps.map((step: any) => ({ id: step.id, task: step.task, status: 'PENDING' })),
       lastSeq: event.seq,
     };
@@ -107,6 +113,16 @@ export function applyEvent(summary: RunSummary | null, event: RunEvent): RunSumm
     return next;
   }
 
+  if (event.type === 'RunBlocked') {
+    next.blockedBy = event.data.blockedBy;
+    return next;
+  }
+  if (event.type === 'RunAdmitted') {
+    next.status = 'RUNNING';
+    delete next.blockedBy;
+    return next;
+  }
+
   if (event.type === 'RunPaused') {
     next.status = 'PAUSED';
     next.pausedOn = event.data.rows;
@@ -136,12 +152,15 @@ export function applyEvent(summary: RunSummary | null, event: RunEvent): RunSumm
   if (event.type === 'RunCancelling') {
     next.status = 'CANCELLING';
     delete next.pausedOn;
+    delete next.blockedBy;
     return next;
   }
 
   // Back to work: what succeeded stands, and everything else gets another go
   if (event.type === 'RunRetried') {
-    next.status = 'RUNNING';
+    // An exclusive run needs its slot again, which it gave up when it ended
+    next.status = next.exclusive ? 'QUEUED' : 'RUNNING';
+    next.retries = (next.retries ?? 0) + 1;
     for (const field of ['endedAt', 'durationMs', 'failedStepId', 'error'] as const) delete next[field];
     next.steps = next.steps.map(step => (step.status === 'SUCCEEDED' ? step : { id: step.id, task: step.task, status: 'PENDING' }));
     return next;
@@ -201,6 +220,8 @@ export function applyEvent(summary: RunSummary | null, event: RunEvent): RunSumm
     case 'RunAbandoned':
     case 'RunCompensated':
     case 'RunCompensationFailed':
+    case 'RunSkipped':
+      if (event.data.blockedBy) next.blockedBy = event.data.blockedBy;
       next.status = RUN_ENDINGS[event.type];
       next.endedAt = event.at;
       next.durationMs = msBetween(next.startedAt, event.at);

@@ -1874,8 +1874,14 @@ async function runPlan(input, button, results) {
         renderBoardClassesOnly();
       });
       failedRun = result.status !== 'SUCCEEDED';
+      // Not failures: the run is waiting for a person or another run, or gave way to one. Run history has the details
+      const notice = {
+        PAUSED: 'A step is waiting for a person. Open the run in run history to rerun it or say how it ended.',
+        QUEUED: `It is waiting for run ${result.blockedBy} of this workflow to end.`,
+        SKIPPED: `Run ${result.blockedBy} of this workflow was still going, so this one was skipped. Nothing ran.`,
+      }[result.status];
       body = failedRun
-        ? { message: result.error ?? `Run ended as ${result.status}`, stepId: result.failedStepId, runId: result.runId }
+        ? { message: notice ?? result.error ?? `Run ended as ${result.status}`, stepId: result.failedStepId, runId: result.runId, notice: Boolean(notice) }
         : { ...result, workflow: accepted.workflow };
     }
     const seconds = ((performance.now() - started) / 1000).toFixed(1);
@@ -1904,7 +1910,7 @@ async function runPlan(input, button, results) {
       }
     } else {
       if (body.stepId) state.stepResults[body.stepId] = 'failed';
-      const kind = failedRun ? `Step "${body.stepId ?? '?'}" failed` : response.status >= 500 ? 'The server failed' : 'Rejected before running';
+      const kind = body.notice ? 'The run has not finished' : failedRun ? `Step "${body.stepId ?? '?'}" failed` : response.status >= 500 ? 'The server failed' : 'Rejected before running';
       const messages = [].concat(body.message ?? `HTTP ${response.status}`);
       const details = (body.errors ?? []).map(e => (typeof e === 'string' ? e : `${e.property}: ${Object.values(e.constraints ?? {}).join(', ')}`));
       if (messages.length > 1) details.unshift(...messages.slice(1));
@@ -1928,7 +1934,8 @@ async function followRun(runId, onProgress) {
   for (;;) {
     const r = await api('GET', `/runs/${runId}/result`);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    if (!['RUNNING', 'COMPENSATING', 'CANCELLING'].includes(r.body.status)) return r.body;
+    const active = ['RUNNING', 'COMPENSATING', 'CANCELLING'].includes(r.body.status) || (r.body.status === 'QUEUED' && !r.body.blockedBy);
+    if (!active) return r.body;
     onProgress(r.body);
     await new Promise(resolve => setTimeout(resolve, 300));
   }

@@ -408,6 +408,8 @@
             <option>FAILED</option>
             <option>RUNNING</option>
             <option>PAUSED</option>
+            <option>QUEUED</option>
+            <option>SKIPPED</option>
             <option>COMPENSATING</option>
             <option>COMPENSATED</option>
             <option>COMPENSATION_FAILED</option>
@@ -793,8 +795,8 @@ async function run(storedName) {
     for (const [id, step] of Object.entries(result.steps)) stepStatus[id] = STEP_STATE[step.status];
     if (result.status === 'SUCCEEDED') {
       renderSuccess(parsed.steps, { ...result, workflow: accepted.workflow }, ms);
-    } else if (result.status === 'PAUSED') {
-      // A step is waiting for a person; the run's own view is where that is dealt with
+    } else if (['PAUSED', 'QUEUED', 'SKIPPED'].includes(result.status)) {
+      // Waiting for a person or for another run, or gave way to one: the run's own view explains which
       await showRun(result.runId);
     } else {
       const task = parsed.steps.find(step => step.id === result.failedStepId)?.task;
@@ -820,7 +822,9 @@ async function followRun(runId, onProgress) {
     const response = await fetch(`/runs/${runId}/result`);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const result = await response.json();
-    if (!RUN_ACTIVE.includes(result.status)) return result;
+    // A queued run that knows what it is waiting for may wait a long time, so stop and show that
+    const active = RUN_ACTIVE.includes(result.status) || (result.status === 'QUEUED' && !result.blockedBy);
+    if (!active) return result;
     onProgress(result);
     await new Promise(resolve => setTimeout(resolve, 300));
   }
@@ -1002,6 +1006,17 @@ async function showRun(runId) {
       ` · started ${formatTime(run.startedAt)}`;
     const banner = el('div', { className: `banner ${kind}` }, el('b', { textContent: headline }));
     if (run.error) banner.append(el('div', { textContent: run.failedStepId ? `Step "${run.failedStepId}": ${run.error}` : run.error }));
+    if (run.blockedBy) {
+      const other = el('a', { href: `#run=${run.blockedBy}`, textContent: `run ${run.blockedBy}` });
+      other.addEventListener('click', event => {
+        event.preventDefault();
+        showRun(run.blockedBy);
+      });
+      const text = run.status === 'SKIPPED'
+        ? [document.createTextNode('Skipped, because '), other, document.createTextNode(' of this workflow was still going. Nothing ran.')]
+        : [document.createTextNode('Waiting for '), other, document.createTextNode(', which holds this workflow\'s slot. If that run is paused, it needs a person before this one can start.')];
+      banner.append(el('div', {}, text));
+    }
 
     const load = el('button', { type: 'button', textContent: 'Load into editor' });
     load.addEventListener('click', () => loadIntoEditor(run));
@@ -1018,7 +1033,7 @@ async function showRun(runId) {
     };
     const actions = el('div', { className: 'row', style: 'margin-bottom: 12px' }, [
       load,
-      ...(['RUNNING', 'PAUSED'].includes(run.status) ? [runAction('Cancel run', 'cancel')] : []),
+      ...(['RUNNING', 'PAUSED', 'QUEUED'].includes(run.status) ? [runAction('Cancel run', 'cancel')] : []),
       ...(['FAILED', 'CANCELLED'].includes(run.status) && !run.steps.some(step => step.final) ? [runAction('Retry from failed step', 'retry')] : []),
       el('span', { className: 'hint', textContent: `Run ${run.id}${where} · ${events.length} events` }),
     ]);

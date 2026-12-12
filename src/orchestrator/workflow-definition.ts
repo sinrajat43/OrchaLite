@@ -1,5 +1,5 @@
 import { ValidateFunction } from 'ajv';
-import { compileTemplate, findReferences, Template } from '../expressions/template';
+import { compileTemplate, findReferences, resolveTemplate, Template } from '../expressions/template';
 import { ajv, formatSchemaErrors, validatorFor } from './schema-validator';
 import { DEFAULT_INTERRUPT_POLICY, FAILURE_POLICIES, FailurePolicy, INTERRUPT_POLICIES, InterruptPolicy, Task } from '../tasks/task.interface';
 import { TaskLookup } from './task-registry.service';
@@ -49,12 +49,28 @@ export interface RetryPolicy {
   maxBackoffMs?: number;
 }
 
+export const OVERLAP_POLICIES = ['skip', 'queue'] as const;
+export type OverlapPolicy = (typeof OVERLAP_POLICIES)[number];
+
+/** One run at a time, per workflow name and key */
+export interface Exclusive {
+  /** May contain {{ ... }} expressions over input; without it, every run of the workflow shares one slot */
+  key?: string;
+  /** What a run does when another holds its slot: end at once as SKIPPED, or wait its turn */
+  onOverlap: OverlapPolicy;
+}
+
+/** A resolved key longer than this is refused */
+export const MAX_EXCLUSIVE_KEY_LENGTH = 200;
+
 export interface WorkflowDefinition {
   name: string;
   /** Values a run must supply, by name */
   input?: Record<string, InputDeclaration>;
   /** How many steps may be in flight at once, across all runs of this workflow */
   concurrency?: number;
+  /** Stops runs of this workflow from overlapping; off by default, since only its author knows whether overlap is safe */
+  exclusive?: Exclusive;
   steps: WorkflowStep[];
 }
 
@@ -76,6 +92,8 @@ export interface CompiledWorkflow {
   steps: CompiledStep[];
   /** Validates run input and fills in defaults */
   validateInput: ValidateFunction;
+  /** Set when the definition is exclusive and names a key */
+  exclusiveKey?: Template;
 }
 
 const validateRetry = validatorFor({
@@ -308,10 +326,64 @@ export function validateWorkflow(definition: WorkflowDefinition, tasks: TaskLook
     return { step, params: params.template, when: control[0]?.template, forEach: control[1]?.template, upstream, compensate, onInterrupted, onFailure: step.onFailure ?? 'fail' };
   });
 
+  const exclusiveKey = compileExclusive(definition.exclusive, declaredInputs, issues);
+
   if (issues.length > 0) {
     throw new WorkflowDefinitionError(issues);
   }
-  return { definition, steps: compiled, validateInput };
+  return { definition, steps: compiled, validateInput, ...(exclusiveKey ? { exclusiveKey } : {}) };
+}
+
+/** The key is worked out when a run is accepted, before any step exists, so it can only read input */
+function compileExclusive(exclusive: Exclusive | undefined, declaredInputs: Set<string>, issues: string[]): Template | undefined {
+  if (exclusive === undefined) return undefined;
+  if (!exclusive || typeof exclusive !== 'object' || !OVERLAP_POLICIES.includes(exclusive.onOverlap)) {
+    issues.push(`exclusive.onOverlap must be one of ${OVERLAP_POLICIES.join(', ')}`);
+    return undefined;
+  }
+  const unknown = Object.keys(exclusive).filter(field => field !== 'key' && field !== 'onOverlap');
+  if (unknown.length) issues.push(`exclusive has unknown field${unknown.length > 1 ? 's' : ''} ${unknown.map(field => `"${field}"`).join(', ')}`);
+  if (exclusive.key === undefined) return undefined;
+  if (typeof exclusive.key !== 'string' || !exclusive.key) {
+    issues.push('exclusive.key must be a non-empty string');
+    return undefined;
+  }
+  const key = compileTemplate(exclusive.key, 'exclusive.key');
+  issues.push(...key.issues);
+  for (const { expr, path } of key.expressions) {
+    const refs = findReferences(expr, path);
+    issues.push(...refs.issues);
+    if (refs.steps.size) issues.push(`${path} can only read input, because it is worked out before any step runs`);
+    for (const name of refs.inputs) {
+      if (!declaredInputs.has(name)) issues.push(`${path} references undeclared input "${name}"`);
+    }
+  }
+  return key.issues.length ? undefined : key.template;
+}
+
+/**
+ * The slot an exclusive run must hold while it runs: the workflow's name, plus
+ * its key resolved against the run's input
+ * @returns undefined if the definition is not exclusive
+ * @throws RunInputError if the key cannot be resolved to a short piece of text
+ */
+export async function exclusiveSlot(compiled: CompiledWorkflow, input: Record<string, unknown>): Promise<string | undefined> {
+  const { exclusive, name } = compiled.definition;
+  if (!exclusive) return undefined;
+  if (!compiled.exclusiveKey) return name;
+  let key: unknown;
+  try {
+    key = await resolveTemplate(compiled.exclusiveKey, { input }, 'exclusive.key');
+  } catch (error) {
+    throw new RunInputError([`exclusive.key could not be resolved: ${(error as Error).message}`]);
+  }
+  if (!['string', 'number', 'boolean'].includes(typeof key) || key === '') {
+    throw new RunInputError([`exclusive.key must resolve to text, a number or a boolean; it gave ${JSON.stringify(key) ?? 'nothing'}`]);
+  }
+  if (String(key).length > MAX_EXCLUSIVE_KEY_LENGTH) {
+    throw new RunInputError([`exclusive.key resolved to ${String(key).length} characters; the limit is ${MAX_EXCLUSIVE_KEY_LENGTH}`]);
+  }
+  return `${name}:${key}`;
 }
 
 /**
@@ -321,10 +393,19 @@ export function validateWorkflow(definition: WorkflowDefinition, tasks: TaskLook
  * @throws RunInputError if the input does not match the declared input
  */
 export function checkRun(definition: WorkflowDefinition, tasks: TaskLookup, runInput?: Record<string, unknown>): Record<string, unknown> {
+  return compileRun(definition, tasks, runInput).input;
+}
+
+/**
+ * checkRun, also returning the compiled definition
+ * @throws WorkflowDefinitionError if the definition is invalid
+ * @throws RunInputError if the input does not match the declared input
+ */
+export function compileRun(definition: WorkflowDefinition, tasks: TaskLookup, runInput?: Record<string, unknown>): { compiled: CompiledWorkflow; input: Record<string, unknown> } {
   const compiled = validateWorkflow(definition, tasks);
   const input = structuredClone(runInput ?? {});
   if (!compiled.validateInput(input)) {
     throw new RunInputError(formatSchemaErrors(compiled.validateInput.errors, 'input'));
   }
-  return input;
+  return { compiled, input };
 }
