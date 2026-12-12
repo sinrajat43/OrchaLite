@@ -1,6 +1,7 @@
-import { IsString, IsArray, IsOptional, ValidateNested, ArrayMinSize, IsNotEmpty, IsObject, IsDefined, Matches, IsInt, Min } from 'class-validator';
+import { IsString, IsArray, IsOptional, ValidateNested, ArrayMinSize, IsNotEmpty, IsObject, IsDefined, Matches, IsInt, IsIn, Min, MaxLength, Allow } from 'class-validator';
 import { Type } from 'class-transformer';
-import { Compensation, RetryPolicy } from '../../orchestrator/workflow-definition';
+import { Compensation, Exclusive, RetryPolicy } from '../../orchestrator/workflow-definition';
+import { FAILURE_POLICIES, FailurePolicy, INTERRUPT_POLICIES, InterruptPolicy } from '../../tasks/task.interface';
 
 export class WorkflowStepDto {
   @IsString()
@@ -47,6 +48,14 @@ export class WorkflowStepDto {
   @IsOptional()
   @IsObject()
   compensate?: Compensation;
+
+  @IsOptional()
+  @IsIn(INTERRUPT_POLICIES)
+  onInterrupted?: InterruptPolicy;
+
+  @IsOptional()
+  @IsIn(FAILURE_POLICIES)
+  onFailure?: FailurePolicy;
 }
 
 export const WORKFLOW_NAME = /^[A-Za-z0-9_.-]+$/;
@@ -64,6 +73,11 @@ export class WorkflowDefinitionDto {
   @IsInt()
   @Min(1)
   concurrency?: number;
+
+  /** Checked in full with the rest of the definition */
+  @IsOptional()
+  @IsObject()
+  exclusive?: Exclusive;
 
   @IsArray()
   @ValidateNested({ each: true })
@@ -93,4 +107,32 @@ export class RunStoredWorkflowDto {
   @IsInt()
   @Min(1)
   version?: number;
+}
+
+/** Which paused step an action is for: the step, or one item of a forEach step */
+export class StepActionDto {
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  index?: number;
+}
+
+export class RerunStepDto extends StepActionDto {
+  /** Replaces the step's params for this attempt; checked against the task's schema */
+  @IsOptional()
+  @IsObject()
+  params?: Record<string, unknown>;
+}
+
+export class MarkSucceededDto extends StepActionDto {
+  /** What later steps read as this step's output; checked against the task's output schema */
+  @Allow()
+  output: unknown;
+}
+
+export class MarkFailedDto extends StepActionDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
+  reason?: string;
 }

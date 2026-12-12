@@ -25,12 +25,13 @@ describe('stored workflow definitions', () => {
   it('versions a definition each time it changes, and not when it is resubmitted unchanged', async () => {
     expect(await api.request('POST', '/workflows', definition('{{ input.n * 2 }}'))).toEqual({
       status: 201,
-      body: { name: 'double', version: 1, created: true },
+      body: { name: 'double', version: 1, created: true, warnings: [] },
     });
     expect((await api.request('POST', '/workflows', definition('{{ input.n * 2 }}'))).body).toEqual({
       name: 'double',
       version: 1,
       created: false,
+      warnings: [],
     });
     expect((await api.request('POST', '/workflows', definition('{{ input.n * 3 }}'))).body.version).toBe(2);
 
@@ -98,5 +99,30 @@ describe('stored workflow definitions', () => {
     );
 
     expect(saves.map(s => s.version).sort()).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it('saves a definition that reads a field its upstream task does not produce, and warns about it', async () => {
+    const reads = (field: string) => ({
+      name: 'reads-status',
+      steps: [
+        { id: 'fetch', task: 'http.request', params: { url: 'http://localhost:1/never-called' }, dependsOn: [] },
+        { id: 'use', task: 'transform', params: { value: `{{ steps.fetch.output.${field} }}` }, dependsOn: ['fetch'] },
+      ],
+    });
+
+    expect(await api.request('POST', '/workflows', reads('statusCode'))).toEqual({
+      status: 201,
+      body: {
+        name: 'reads-status',
+        version: 1,
+        created: true,
+        warnings: [
+          'Step "use" params.value reads steps.fetch.output.statusCode, but the output of http.request has no field "statusCode" (it has: url, ok, status, headers, body, durationMs, error)',
+        ],
+      },
+    });
+    // The warning is worked out from the definition, so a resubmission gets it again
+    expect((await api.request('POST', '/workflows', reads('statusCode'))).body).toMatchObject({ created: false, warnings: [expect.stringContaining('statusCode')] });
+    expect((await api.request('POST', '/workflows', reads('body.items[0].id'))).body).toEqual({ name: 'reads-status', version: 2, created: true, warnings: [] });
   });
 });

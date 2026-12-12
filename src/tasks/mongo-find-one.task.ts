@@ -18,6 +18,7 @@ export type MongoFindOneParams = Static<typeof MongoFindOneParamsSchema>;
 export class MongoFindOneTask implements Task<MongoFindOneParams, Record<string, unknown> | null> {
   readonly paramsSchema = MongoFindOneParamsSchema;
   readonly outputSchema = Type.Union([Type.Object({}), Type.Null()]);
+  readonly onInterrupted = 'rerun' as const;
 
   async execute({ params }: TaskContext<MongoFindOneParams>): Promise<Record<string, unknown> | null> {
     const { db } = mongoose.connection;

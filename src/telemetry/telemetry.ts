@@ -11,7 +11,7 @@ import { TaskLogger } from '../tasks/task.interface';
 /** Nest injection token for Telemetry */
 export const TELEMETRY = Symbol('TELEMETRY');
 
-export type StepOutcome = 'succeeded' | 'failed' | 'dead_lettered' | 'retried' | 'waiting' | 'rate_limited' | 'cancelled' | 'requeued' | 'lease_lost';
+export type StepOutcome = 'succeeded' | 'failed' | 'dead_lettered' | 'retried' | 'waiting' | 'rate_limited' | 'cancelled' | 'requeued' | 'lease_lost' | 'paused';
 
 export interface StepIdentity {
   runId: string;
@@ -45,6 +45,8 @@ export interface Telemetry {
   logger(fields: Record<string, unknown>): TaskLogger;
   startStep(step: StepIdentity): StepSpan;
   runEnded(run: RunEnding): void;
+  /** A step was stopped with its outcome unknown; action is what its onInterrupted setting did about it */
+  stepInterrupted(task: string, action: string): void;
   /** Prometheus text, for /metrics */
   metrics(): Promise<string>;
   /** Called at each scrape to read gauges from the database */
@@ -55,6 +57,7 @@ export interface Telemetry {
 export interface GaugeValues {
   queue: { ready: number; delayed: number; leased: number };
   activeRuns: number;
+  pausedSteps: number;
 }
 
 const quietLogger: TaskLogger = { log: () => undefined, warn: () => undefined, error: () => undefined, debug: () => undefined };
@@ -63,6 +66,7 @@ export const noTelemetry: Telemetry = {
   logger: () => quietLogger,
   startStep: () => ({ end: () => undefined }),
   runEnded: () => undefined,
+  stepInterrupted: () => undefined,
   metrics: async () => '',
   onCollect: () => undefined,
   shutdown: async () => undefined,
@@ -119,6 +123,7 @@ export class EngineTelemetry implements Telemetry {
   private readonly stepDuration: Histogram<string>;
   private readonly stepAttempts: Counter<string>;
   private readonly runsEnded: Counter<string>;
+  private readonly stepsInterrupted: Counter<string>;
   private collect?: () => Promise<GaugeValues>;
 
   constructor(tracesMode = process.env.ORCHALITE_TRACES) {
@@ -148,6 +153,13 @@ export class EngineTelemetry implements Telemetry {
     });
     this.runsEnded = new Counter({ name: 'orchalite_runs_ended_total', help: 'Runs that ended, by status', labelNames: ['status'], registers });
 
+    this.stepsInterrupted = new Counter({
+      name: 'orchalite_steps_interrupted_total',
+      help: 'Steps stopped by a timeout, a crash or a shutdown before their outcome was known, by what was done about it',
+      labelNames: ['task', 'action'],
+      registers,
+    });
+
     const read = async (set: (values: GaugeValues) => void) => {
       if (this.collect) set(await this.collect());
     };
@@ -168,6 +180,18 @@ export class EngineTelemetry implements Telemetry {
         await read(({ activeRuns }) => this.set(activeRuns));
       },
     });
+    new Gauge({
+      name: 'orchalite_steps_paused',
+      help: 'Steps waiting for a person to rerun them or say how they ended',
+      registers,
+      async collect() {
+        await read(({ pausedSteps }) => this.set(pausedSteps));
+      },
+    });
+  }
+
+  stepInterrupted(task: string, action: string): void {
+    this.stepsInterrupted.inc({ task, action });
   }
 
   onCollect(collect: () => Promise<GaugeValues>): void {

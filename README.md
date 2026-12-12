@@ -103,6 +103,12 @@ A definition is checked before any step runs. Expressions must parse, may only
 read steps the step depends on (directly or indirectly), and may only read
 declared input.
 
+Saving a workflow also returns `warnings` for reads that cannot work: a path
+such as `steps.fetch.output.statusCode` when `http.request` has no such field.
+A warning never stops a save or a run. The check only covers plain paths into
+outputs whose fields the task names, so it says nothing about `transform`,
+`mongo.findOne`, a response `body`, or a path that goes through a function.
+
 ### Control flow
 
 ```json
@@ -282,14 +288,34 @@ instead of starting another. Reusing a key for a different request is a `409`.
 | `retry` | Tries in total, with exponential backoff and jitter. Once by default. Errors a task marks terminal, such as most HTTP 4xx, are not retried. Out of attempts, the step goes to `/dead-letters` |
 | `timeoutMs` | Limit for one attempt; 5 minutes by default. The task's `signal` is aborted |
 | `compensate` | Undoes this step if a later step fails. Finished steps are undone latest first, and the run ends `COMPENSATED`, or `COMPENSATION_FAILED` if an undo gives up |
+| `onInterrupted` | What to do when the step is stopped before it answers, so nobody knows if its effect happened: a timeout, a worker that died or shut down, or a write whose connection dropped. `rerun` runs it again, `pause` holds it for a person, `fail` fails it saying the outcome is unknown, and `final` fails it and refuses to retry the run. By default the task decides (`GET /tasks` shows how), and a task that does not say is paused |
+| `onFailure` | What to do once the step has reported an error and has no tries left: `fail` (the default), `pause`, or `final` |
 | `when`, `forEach` | Run the step conditionally, or once per item |
 | `concurrency` | On a `forEach` step: items in flight at once. On a definition: steps in flight across all its runs |
+
+### One run at a time
+
+A definition can stop its runs from overlapping. It is off by default.
+
+```json
+{ "name": "release-watcher", "exclusive": { "key": "{{ input.repo }}", "onOverlap": "skip" }, "steps": [] }
+```
+
+| Field | Means |
+| --- | --- |
+| `key` | One run at a time per workflow name and key. It can read `input` only. Without it, every run of the workflow shares one slot |
+| `onOverlap` | `skip`: a run that finds another going ends at once as `SKIPPED`, with no steps run. `queue`: it waits as `QUEUED` and runs get their turn oldest first |
+
+A run that is waiting or was skipped names the run holding the slot in
+`blockedBy`. A paused run keeps its slot, so runs behind it wait until someone
+deals with the paused step. Retrying a failed run needs the slot again, and is
+refused with `409` while another run holds it.
 
 ### Stored workflows
 
 | Endpoint | Does |
 | --- | --- |
-| `POST /workflows` | Validates a definition and stores it as the next version of its `name`; resubmitting the latest unchanged returns that version (`created: false`) |
+| `POST /workflows` | Validates a definition and stores it as the next version of its `name`; resubmitting the latest unchanged returns that version (`created: false`). The response lists `warnings` about output fields a step reads that its upstream task does not produce |
 | `GET /workflows` | Each name with its latest version and version count |
 | `GET /workflows/:name` | The latest version |
 | `GET /workflows/:name/versions`, `GET /workflows/:name/versions/:version` | History, and one version |
@@ -310,13 +336,34 @@ Every run the engine accepts is recorded in MongoDB: an append-only timeline in
 | Endpoint | Does |
 | --- | --- |
 | `GET /runs?status=FAILED&name=...&limit=20&before=<runId>` | Run summaries, newest first; `before` pages to older runs |
-| `GET /runs/:id` | One run: status, input, the stored workflow version if any, and each step's status, timing, retries, error or skip reason |
+| `GET /runs/:id` | One run: status, input, the stored workflow version if any, the run it is waiting for (`blockedBy`), and each step's status, timing, retries, error or skip reason |
 | `GET /runs/:id/result` | The run's status and each step's full output |
 | `GET /runs/:id/events` | The full timeline (outputs over 256 KB appear as a preview) |
-| `POST /runs/:id/cancel` | Skips what has not started and aborts what has; the run ends `CANCELLED`. Finished steps are not undone |
-| `POST /runs/:id/retry` | Runs a `FAILED` or `CANCELLED` run again from where it stopped; what succeeded stands |
+| `POST /runs/:id/cancel` | Skips what has not started and aborts what has; the run ends `CANCELLED`. Finished steps are not undone. A `QUEUED` or `PAUSED` run can be cancelled too |
+| `POST /runs/:id/retry` | Runs a `FAILED` or `CANCELLED` run again from where it stopped; what succeeded stands. Refused with `409` if a step failed as `final` |
 | `GET /dead-letters` | Steps the engine gave up on, and why |
-| `GET /metrics` | Prometheus metrics: queue depth, step latency, attempts by outcome, runs |
+| `GET /paused`, `GET /runs/:id/paused` | Steps waiting for a person, with why, the params a rerun would send and its idempotency key |
+| `POST /runs/:id/steps/:stepId/rerun` | Runs a paused step again. With no body it keeps its idempotency key; `{ "params": {...} }` replaces its params and gets a new key, so it can repeat the effect if the first request landed. `index` names one item of a `forEach` step, here and below |
+| `POST /runs/:id/steps/:stepId/succeed` | Ends a paused step as succeeded with `{ "output": ... }`, which later steps read |
+| `POST /runs/:id/steps/:stepId/fail` | Ends a paused step as failed, with an optional `reason`. The run fails as usual, undoing earlier steps |
+| `GET /metrics` | Prometheus metrics: queue depth, step latency, attempts by outcome, runs, steps interrupted and steps paused |
+
+While a run is unfinished, each step in `GET /runs/:id` that is not running
+carries `waiting: { code, message, until? }`. The codes are stable; the
+messages are for people and may change. It is worked out when you ask, so it
+describes that moment and keeps no history.
+
+| Code | The step is waiting for |
+| --- | --- |
+| `dependency` | An earlier step, named in the message |
+| `scheduler` | Nothing but the scheduler's next pass |
+| `step_limit`, `workflow_limit`, `task_limit`, `run_window` | Room under a concurrency limit: the step's, the workflow's, the task's, or the run's window |
+| `no_worker` | A worker. They are all busy, or none is running; the engine cannot tell which |
+| `retry_backoff`, `rate_limit`, `task_wait` | A set time (`until`): the backoff before a retry, a connection's rate limit, or a wait the task asked for |
+| `paused` | A person |
+| `run_blocked` | Another run of the same exclusive workflow, named in the message |
+
+A `forEach` step sums up its items under the commonest reason.
 
 ### Triggers
 

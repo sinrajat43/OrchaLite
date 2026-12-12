@@ -261,6 +261,10 @@
   .tl-bar.SUCCEEDED { background: var(--ok); }
   .tl-bar.FAILED { background: var(--bad); }
   .tl-bar.RUNNING { background: var(--accent); }
+  .tl-bar.PAUSED { background: var(--bad); opacity: 0.55; }
+  .paused-step { border: 1px solid var(--bad); border-radius: 8px; padding: 12px; margin-bottom: 12px; }
+  .paused-step textarea { width: 100%; min-height: 84px; font: 12.5px var(--mono); margin: 6px 0; }
+  .paused-step .row { flex-wrap: wrap; }
   .tl-dur { color: var(--muted); font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; }
   .err { color: var(--bad); overflow-wrap: anywhere; }
   /* Section headings with controls, folding sections, and lists that scroll inside their section */
@@ -403,6 +407,9 @@
             <option>SUCCEEDED</option>
             <option>FAILED</option>
             <option>RUNNING</option>
+            <option>PAUSED</option>
+            <option>QUEUED</option>
+            <option>SKIPPED</option>
             <option>COMPENSATING</option>
             <option>COMPENSATED</option>
             <option>COMPENSATION_FAILED</option>
@@ -788,6 +795,9 @@ async function run(storedName) {
     for (const [id, step] of Object.entries(result.steps)) stepStatus[id] = STEP_STATE[step.status];
     if (result.status === 'SUCCEEDED') {
       renderSuccess(parsed.steps, { ...result, workflow: accepted.workflow }, ms);
+    } else if (['PAUSED', 'QUEUED', 'SKIPPED'].includes(result.status)) {
+      // Waiting for a person or for another run, or gave way to one: the run's own view explains which
+      await showRun(result.runId);
     } else {
       const task = parsed.steps.find(step => step.id === result.failedStepId)?.task;
       renderFailure(500, { message: result.error ?? `Run ended as ${result.status}`, stepId: result.failedStepId, task, runId: result.runId }, ms);
@@ -803,7 +813,7 @@ async function run(storedName) {
   }
 }
 
-const STEP_STATE = { pending: undefined, running: 'running', succeeded: 'done', failed: 'failed', dead_lettered: 'failed', skipped: 'skipped', cancelled: 'skipped' };
+const STEP_STATE = { pending: undefined, running: 'running', succeeded: 'done', failed: 'failed', dead_lettered: 'failed', skipped: 'skipped', cancelled: 'skipped', paused: 'running' };
 const RUN_ACTIVE = ['RUNNING', 'COMPENSATING', 'CANCELLING'];
 
 /** Polls a run until it ends, reporting its progress; returns the final result */
@@ -812,7 +822,9 @@ async function followRun(runId, onProgress) {
     const response = await fetch(`/runs/${runId}/result`);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const result = await response.json();
-    if (!RUN_ACTIVE.includes(result.status)) return result;
+    // A queued run that knows what it is waiting for may wait a long time, so stop and show that
+    const active = RUN_ACTIVE.includes(result.status) || (result.status === 'QUEUED' && !result.blockedBy);
+    if (!active) return result;
     onProgress(result);
     await new Promise(resolve => setTimeout(resolve, 300));
   }
@@ -911,6 +923,62 @@ function loadIntoEditor(run) {
   refresh();
 }
 
+const EDIT_WARNING = 'Changing the params gives the attempt a new idempotency key. If the paused request did reach its target, the rerun can repeat its effect.';
+
+/** One paused step: why it stopped, and the three things a person can do about it */
+function renderPausedStep(paused, done) {
+  const label = paused.index === undefined ? paused.stepId : `${paused.stepId} [item ${paused.index}]`;
+  const original = paused.params === undefined ? '' : JSON.stringify(paused.params, null, 2);
+  const params = el('textarea', { value: original, spellcheck: false });
+  const output = el('textarea', { placeholder: 'Output for later steps to read, as JSON', spellcheck: false });
+  const reason = el('input', { type: 'text', placeholder: 'Why it failed (optional)', style: 'flex: 1; min-width: 180px' });
+  const message = el('div', { className: 'err' });
+  const edited = el('p', { className: 'hint', textContent: EDIT_WARNING, hidden: true });
+  params.addEventListener('input', () => (edited.hidden = params.value.trim() === original.trim()));
+
+  const act = async (path, read) => {
+    let body;
+    try {
+      body = { ...(paused.index === undefined ? {} : { index: paused.index }), ...read() };
+    } catch (error) {
+      message.textContent = `Not valid JSON: ${error.message}`;
+      return;
+    }
+    const response = await api('POST', `/runs/${paused.runId}/steps/${encodeURIComponent(paused.stepId)}/${path}`, body);
+    if (!response.ok) {
+      message.textContent = messageOf(response.body);
+      return;
+    }
+    done(response.body);
+  };
+  const button = (text, path, read) => {
+    const node = el('button', { type: 'button', textContent: text });
+    node.addEventListener('click', () => act(path, read));
+    return node;
+  };
+
+  return el('div', { className: 'paused-step' }, [
+    el('div', {}, [el('b', { textContent: `Step "${label}" is waiting for you` }), document.createTextNode(' '), el('code', { textContent: paused.task })]),
+    el('div', { className: 'err', textContent: paused.error }),
+    el('p', {
+      className: 'hint',
+      textContent: paused.reason === 'outcome_unknown'
+        ? 'It was stopped before it answered, so its request may or may not have taken effect. Check the target, then choose.'
+        : 'It reported an error and its definition asks for a person to decide what happens next.',
+    }),
+    el('label', { className: 'hint', textContent: paused.paramsError ? `Params (${paused.paramsError})` : `Params for a rerun · idempotency key ${paused.idempotencyKey}` }),
+    params,
+    edited,
+    el('div', { className: 'row' }, [
+      button('Rerun', 'rerun', () => (params.value.trim() === original.trim() && original ? {} : { params: JSON.parse(params.value) })),
+    ]),
+    output,
+    el('div', { className: 'row' }, [button('Mark succeeded with this output', 'succeed', () => ({ output: JSON.parse(output.value) }))]),
+    el('div', { className: 'row', style: 'margin-top: 6px' }, [reason, button('Mark failed', 'fail', () => (reason.value.trim() ? { reason: reason.value.trim() } : {}))]),
+    message,
+  ]);
+}
+
 async function showRun(runId) {
   selectedRunId = runId;
   renderHistory();
@@ -920,9 +988,10 @@ async function showRun(runId) {
   const top = host.closest('section').getBoundingClientRect().top;
   if (top < 0 || top > window.innerHeight - 120) host.closest('section').scrollIntoView({ behavior: 'smooth', block: 'start' });
   try {
-    const [run, events] = await Promise.all([
+    const [run, events, pausedSteps] = await Promise.all([
       fetch(`/runs/${runId}`).then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`)))),
       fetch(`/runs/${runId}/events`).then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`)))),
+      fetch(`/runs/${runId}/paused`).then(r => (r.ok ? r.json() : [])),
     ]);
     if (selectedRunId !== runId) return; // another run was picked meanwhile
 
@@ -937,6 +1006,17 @@ async function showRun(runId) {
       ` · started ${formatTime(run.startedAt)}`;
     const banner = el('div', { className: `banner ${kind}` }, el('b', { textContent: headline }));
     if (run.error) banner.append(el('div', { textContent: run.failedStepId ? `Step "${run.failedStepId}": ${run.error}` : run.error }));
+    if (run.blockedBy) {
+      const other = el('a', { href: `#run=${run.blockedBy}`, textContent: `run ${run.blockedBy}` });
+      other.addEventListener('click', event => {
+        event.preventDefault();
+        showRun(run.blockedBy);
+      });
+      const text = run.status === 'SKIPPED'
+        ? [document.createTextNode('Skipped, because '), other, document.createTextNode(' of this workflow was still going. Nothing ran.')]
+        : [document.createTextNode('Waiting for '), other, document.createTextNode(', which holds this workflow\'s slot. If that run is paused, it needs a person before this one can start.')];
+      banner.append(el('div', {}, text));
+    }
 
     const load = el('button', { type: 'button', textContent: 'Load into editor' });
     load.addEventListener('click', () => loadIntoEditor(run));
@@ -953,15 +1033,22 @@ async function showRun(runId) {
     };
     const actions = el('div', { className: 'row', style: 'margin-bottom: 12px' }, [
       load,
-      ...(run.status === 'RUNNING' ? [runAction('Cancel run', 'cancel')] : []),
-      ...(['FAILED', 'CANCELLED'].includes(run.status) ? [runAction('Retry from failed step', 'retry')] : []),
+      ...(['RUNNING', 'PAUSED', 'QUEUED'].includes(run.status) ? [runAction('Cancel run', 'cancel')] : []),
+      ...(['FAILED', 'CANCELLED'].includes(run.status) && !run.steps.some(step => step.final) ? [runAction('Retry from failed step', 'retry')] : []),
       el('span', { className: 'hint', textContent: `Run ${run.id}${where} · ${events.length} events` }),
     ]);
     const inputBlock = run.input && Object.keys(run.input).length
       ? el('details', { className: 'step' }, [el('summary', {}, [el('b', { textContent: 'Input' })]), el('div', { className: 'body' }, el('pre', { textContent: JSON.stringify(run.input, null, 2) }))])
       : null;
 
-    host.replaceChildren(banner, actions, renderTimeline(run));
+    // After an action the run moves on in the background: follow it until it ends or waits again
+    const acted = async result => {
+      host.replaceChildren(el('span', { className: 'hint', textContent: result.warning ?? 'Done. Following the run…' }));
+      await followRun(run.id, () => undefined).catch(() => undefined);
+      loadHistory();
+      if (selectedRunId === run.id) showRun(run.id);
+    };
+    host.replaceChildren(banner, actions, ...pausedSteps.map(paused => renderPausedStep(paused, acted)), renderTimeline(run));
     if (inputBlock) host.append(inputBlock);
     for (const step of run.steps) {
       const summary = el('summary', {}, [
@@ -970,6 +1057,10 @@ async function showRun(runId) {
         badge(step.status),
         ...(step.retries ? [el('span', { className: 'hint', textContent: `${step.retries} ${step.retries === 1 ? 'retry' : 'retries'}` })] : []),
         ...(step.compensation ? [el('span', { className: 'hint', textContent: `undo: ${step.compensation.toLowerCase()}` })] : []),
+        ...(step.pausedItems?.length ? [el('span', { className: 'hint', textContent: `${step.pausedItems.length} paused` })] : []),
+        ...(step.waiting ? [el('span', { className: 'hint', title: step.waiting.code, textContent: `waiting: ${step.waiting.code.replace(/_/g, ' ')}` })] : []),
+        ...(step.outcomeUnknown ? [el('span', { className: 'hint', textContent: 'outcome unknown' })] : []),
+        ...(step.final ? [el('span', { className: 'hint', textContent: 'final' })] : []),
         el('span', { className: 'out', textContent: step.status === 'SUCCEEDED'
           ? (step.iterations !== undefined ? `ran for ${step.iterations} item${step.iterations === 1 ? '' : 's'}` : describe(outputs[step.id]))
           : '' }),
@@ -982,9 +1073,14 @@ async function showRun(runId) {
         }
       } else if (step.status === 'FAILED' || step.status === 'DEAD_LETTERED') {
         body = el('div', { className: 'body' }, el('div', { className: 'err', textContent: step.error }));
+        if (step.final) body.append(el('p', { className: 'hint', textContent: 'This failure is final: the run cannot be retried, so start a new run instead.' }));
+      } else if (step.status === 'PAUSED') {
+        body = el('div', { className: 'body' }, [el('div', { className: 'err', textContent: step.pause?.error }), el('span', { className: 'hint', textContent: 'Paused until someone reruns it or says how it ended.' })]);
       } else {
         const why = { SKIPPED: `Skipped: ${step.reason ?? 'an earlier step failed'}.`, PENDING: 'Not started.', RUNNING: 'Running, or still running when the run ended.', CANCELLED: 'Cancelled while running.' };
-        body = el('div', { className: 'body' }, el('span', { className: 'hint', textContent: why[step.status] }));
+        // An unfinished run says what each step is waiting for; that beats the generic line
+        const waitingFor = step.waiting ? `${step.waiting.message}${step.waiting.until ? ` (until ${formatTime(step.waiting.until)})` : ''}.` : null;
+        body = el('div', { className: 'body' }, el('span', { className: 'hint', textContent: waitingFor ?? why[step.status] }));
       }
       host.append(el('details', { className: 'step' }, [summary, body]));
     }
@@ -1031,9 +1127,13 @@ async function saveWorkflow() {
   if (parsed.blocking || !parsed.workflow) return;
   const { ok, status, body } = await api('POST', '/workflows', parsed.workflow);
   if (ok) {
-    $('runHint').textContent = body.created
+    const saved = body.created
       ? `Saved ${body.name} as version ${body.version}.`
       : `Unchanged: ${body.name} is already version ${body.version}.`;
+    const warnings = body.warnings ?? [];
+    $('runHint').textContent = warnings.length
+      ? `${saved} ${warnings.length === 1 ? 'Warning' : `${warnings.length} warnings`}: ${warnings.join('; ')}`
+      : saved;
     loadStored();
   } else {
     renderFailure(status, body, 0);

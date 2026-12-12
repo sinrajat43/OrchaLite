@@ -1,8 +1,8 @@
 import axios from 'axios';
 import { Static, Type } from '@sinclair/typebox';
-import { Task, TaskContext, TerminalTaskError } from './task.interface';
+import { InterruptPolicy, OutcomeUnknownError, Task, TaskContext, TerminalTaskError } from './task.interface';
 import { TaskHandler } from './task-handler.decorator';
-import { ConnectionParam, isTerminalStatus, requireUrlOrConnection, resolveTarget } from './http-connection';
+import { ConnectionParam, isTerminalStatus, mayHaveLanded, requireUrlOrConnection, resolveTarget } from './http-connection';
 
 const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'] as const;
 const READ_METHODS: string[] = ['GET', 'HEAD'];
@@ -50,6 +50,8 @@ const snippet = (body: unknown) => {
 export class HttpRequestTask implements Task<HttpRequestParams, HttpResponse> {
   readonly paramsSchema = HttpRequestParamsSchema;
   readonly outputSchema = HttpResponseSchema;
+  /** Reads are safe to repeat. A write may have landed, and only the step's author knows if the server honours the Idempotency-Key. */
+  readonly onInterrupted = (params: Record<string, unknown>): InterruptPolicy => (READ_METHODS.includes((params.method as string) ?? 'GET') ? 'rerun' : 'pause');
 
   validate(params: Record<string, unknown>): string[] {
     return requireUrlOrConnection(params);
@@ -79,7 +81,8 @@ export class HttpRequestTask implements Task<HttpRequestParams, HttpResponse> {
       });
     } catch (error) {
       const message = `${method} ${shown} failed: ${(error as Error).message}`;
-      if (throwOnError) throw new Error(message);
+      // No answer to a write: it may have been carried out all the same
+      if (throwOnError) throw !READ_METHODS.includes(method) && mayHaveLanded(error) ? new OutcomeUnknownError(message) : new Error(message);
       return { url: shown, ok: false, status: 0, headers: {}, body: null, durationMs: Date.now() - started, error: message };
     }
 

@@ -593,7 +593,7 @@ describe('failure semantics', () => {
     });
 
     await expect(
-      runWorkflow(workflow([{ ...step('a', 't'), timeoutMs: 30 }]), lookup({ t: never }), quiet)
+      runWorkflow(workflow([{ ...step('a', 't'), timeoutMs: 30, onInterrupted: 'rerun' }]), lookup({ t: never }), quiet)
     ).rejects.toMatchObject({ message: 'Task execution failed: Timed out after 30 ms' });
     expect(signal.aborted).toBe(true);
   });
@@ -602,7 +602,7 @@ describe('failure semantics', () => {
     let calls = 0;
     const slowThenFast = fakeTask(async () => (++calls === 1 ? new Promise(() => undefined) : 'ok'));
 
-    const results = await runWorkflow(workflow([{ ...step('a', 't'), timeoutMs: 30, retry: fast }]), lookup({ t: slowThenFast }), quiet);
+    const results = await runWorkflow(workflow([{ ...step('a', 't'), timeoutMs: 30, retry: fast, onInterrupted: 'rerun' }]), lookup({ t: slowThenFast }), quiet);
 
     expect(results.steps.a).toMatchObject({ output: 'ok', retries: 1 });
   });

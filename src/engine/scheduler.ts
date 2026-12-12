@@ -5,8 +5,10 @@ import { CompiledStep } from '../orchestrator/workflow-definition';
 import { capOutput, appendRunEvent, readRun } from '../runs/run-recorder';
 import { DuplicateEventError, RunStore } from '../runs/run-store';
 import { IllegalTransitionError } from '../runs/run-projection';
+import { isTerminal } from '../runs/run-result';
 import { RunEventType, RunSummary } from '../runs/run.types';
 import { noTelemetry, Telemetry } from '../telemetry/telemetry';
+import { Admission } from './admission';
 import { CompiledRuns } from './compiled-runs';
 import { EngineOptions } from './engine-options';
 import { EngineSignals } from './engine-signals';
@@ -145,7 +147,8 @@ export class Scheduler {
   private async pass(runId: string): Promise<boolean> {
     const { store } = this.deps;
     const run = await readRun(store, runId);
-    if (!run || !['RUNNING', 'COMPENSATING', 'CANCELLING'].includes(run.status) || !run.execution) return false;
+    if (!run || !['RUNNING', 'COMPENSATING', 'CANCELLING', 'PAUSED', 'QUEUED'].includes(run.status) || !run.execution) return false;
+    if (run.status === 'QUEUED') return this.takeTurn(run);
 
     let steps: Map<string, CompiledStep>;
     try {
@@ -157,6 +160,13 @@ export class Scheduler {
 
     const allRows = await store.listStepRuns(runId);
     const rows = allRows.filter(row => !row.compensation);
+    const pausedRows = rows.filter(row => row.status === 'PAUSED').map(row => row.id).sort();
+    if (run.status === 'PAUSED') {
+      // Only an operator's action on a paused step gets a paused run going again
+      if (pausedRows.join() === [...(run.pausedOn ?? [])].sort().join()) return false;
+      await appendRunEvent(store, runId, 'RunResumed', {});
+      return true;
+    }
     if (run.status === 'COMPENSATING') {
       return this.compensate(run, steps, rows, allRows.filter(row => row.compensation));
     }
@@ -171,11 +181,57 @@ export class Scheduler {
       (await this.skipAfterFailure(rows));
     if (changed) return true;
 
-    const reported = await this.report(run, steps, mine);
+    const reported = await this.report(run, steps, mine, items);
     if (reported) return true;
 
     await this.admit();
-    return this.finish(run, steps, rows, mine);
+    if (await this.finish(run, steps, rows, mine)) return true;
+
+    // Other branches carried on while a step waited for a person. Once only such steps are left, the run waits too
+    const stuck = pausedRows.length > 0 && rows.every(row => row.fanOut || isFinished(row) || row.status === 'PAUSED');
+    if (stuck) await appendRunEvent(store, runId, 'RunPaused', { rows: pausedRows });
+    return false;
+  }
+
+  /**
+   * A run of an exclusive workflow, before it starts: it takes its slot, waits
+   * for it, or gives way. The slot is a document with a unique key, so however
+   * many schedulers try, one run gets in. Nothing here is trusted to the leader
+   * lease, which two schedulers can hold for a moment.
+   * @returns true if another pass may get further
+   */
+  private async takeTurn(run: RunSummary): Promise<boolean> {
+    const { store } = this.deps;
+    const { slot, onOverlap } = run.exclusive;
+    const holder = await store.getSlotHolder(slot);
+
+    // Taken on an earlier pass; a crash between the two writes lands here again
+    if (holder === run.id) {
+      await appendRunEvent(store, run.id, 'RunAdmitted', {});
+      return true;
+    }
+    // A run that was retried has work to keep, so it waits its turn whatever the policy
+    const waits = onOverlap === 'queue' || (run.retries ?? 0) > 0;
+
+    if (holder) {
+      const other = await readRun(store, holder);
+      if (!other || isTerminal(other.status)) {
+        // It ended, and whoever ended it died before letting go
+        await store.releaseSlot(slot, holder);
+        return true;
+      }
+      if (!waits) {
+        await this.endRun(run.id, 'RunSkipped', { blockedBy: holder });
+        return false;
+      }
+      if (run.blockedBy !== holder) await appendRunEvent(store, run.id, 'RunBlocked', { blockedBy: holder });
+      return false;
+    }
+
+    // Free: those that wait go oldest first
+    if (waits && (await store.oldestQueuedRun(slot)) !== run.id) return false;
+    await store.takeSlot(slot, run.id);
+    return true;
   }
 
   /** A forEach step ends when its items have: with their outputs in order, or with the first failure */
@@ -194,7 +250,7 @@ export class Scheduler {
       }
       const output = failed ? undefined : await store.getItemOutputs(row.runId, row.stepId);
       let update: Partial<StepRun> = failed
-        ? { status: failed.status, error: failed.error }
+        ? { status: failed.status, error: failed.error, ...(failed.final ? { final: true } : {}), ...(failed.outcomeUnknown ? { outcomeUnknown: true } : {}) }
         : { status: 'SUCCEEDED', output, iterations: own.length };
       if (!failed && Buffer.byteLength(JSON.stringify(output) ?? '') > MAX_ROW_OUTPUT_BYTES) {
         update = { status: 'FAILED', error: `The outputs of the ${own.length} items are too large to store together` };
@@ -300,7 +356,7 @@ export class Scheduler {
   }
 
   /** Writes the timeline events the rows have moved past. Times come from the rows, so they stay accurate. */
-  private async report(run: RunSummary, steps: Map<string, CompiledStep>, mine: Map<string, StepRun>): Promise<boolean> {
+  private async report(run: RunSummary, steps: Map<string, CompiledStep>, mine: Map<string, StepRun>, items: StepRun[]): Promise<boolean> {
     const { store } = this.deps;
     let summary = run;
     let wrote = false;
@@ -314,7 +370,27 @@ export class Scheduler {
         summary = await appendRunEvent(store, run.id, 'StepStarted', { stepId, task: row.task }, new Date(row.startedAt));
         wrote = true;
       }
-      if (!isFinished(row) || !['PENDING', 'RUNNING'].includes(shown().status)) continue;
+
+      // A step waiting for a person, or back from that. One item of a forEach step is reported by its index
+      if (row.fanOut && !isFinished(row)) {
+        const paused = items.filter(item => item.stepId === stepId && item.status === 'PAUSED');
+        const known = shown().pausedItems ?? [];
+        for (const item of paused.filter(item => !known.includes(item.index))) {
+          summary = await appendRunEvent(store, run.id, 'StepPaused', { stepId, index: item.index, reason: item.pause?.reason, error: item.pause?.error }, new Date(item.pause?.at ?? Date.now()));
+          wrote = true;
+        }
+        for (const index of known.filter(index => !paused.some(item => item.index === index))) {
+          summary = await appendRunEvent(store, run.id, 'StepResumed', { stepId, index });
+          wrote = true;
+        }
+      } else if (row.status === 'PAUSED' && shown().status === 'RUNNING') {
+        summary = await appendRunEvent(store, run.id, 'StepPaused', { stepId, reason: row.pause?.reason, error: row.pause?.error }, new Date(row.pause?.at ?? Date.now()));
+        wrote = true;
+      } else if (row.status !== 'PAUSED' && !isFinished(row) && shown().status === 'PAUSED') {
+        summary = await appendRunEvent(store, run.id, 'StepResumed', { stepId });
+        wrote = true;
+      }
+      if (!isFinished(row) || !['PENDING', 'RUNNING', 'PAUSED'].includes(shown().status)) continue;
 
       const at = new Date(row.endedAt ?? Date.now());
       if (row.status === 'SUCCEEDED') {
@@ -322,11 +398,12 @@ export class Scheduler {
         summary = await appendRunEvent(store, run.id, 'StepSucceeded', { stepId, output: capOutput(output), iterations: row.iterations }, at);
       } else if (row.status === 'CANCELLED') {
         // A step that never started shows as skipped instead, and is left alone here
-        if (shown().status === 'RUNNING') summary = await appendRunEvent(store, run.id, 'StepCancelled', { stepId }, at);
+        if (shown().status !== 'PENDING') summary = await appendRunEvent(store, run.id, 'StepCancelled', { stepId }, at);
         else summary = await appendRunEvent(store, run.id, 'StepSkipped', { stepId, reason: SKIP_AFTER_CANCEL }, at);
       } else if (isFailure(row)) {
         const deadLettered = row.status === 'DEAD_LETTERED' ? true : undefined;
-        summary = await appendRunEvent(store, run.id, 'StepFailed', { stepId, error: row.error, deadLettered }, at);
+        const { final, outcomeUnknown } = row;
+        summary = await appendRunEvent(store, run.id, 'StepFailed', { stepId, error: row.error, deadLettered, final: final || undefined, outcomeUnknown: outcomeUnknown || undefined }, at);
       } else {
         summary = await appendRunEvent(store, run.id, 'StepSkipped', { stepId, reason: row.reason }, at);
       }
@@ -366,25 +443,9 @@ export class Scheduler {
     const pending = await store.listPending(options.runWindow);
     if (!pending.length) return;
 
-    const inFlight = await store.countInFlight();
-    const byRun = new Map<string, number>();
-    const byStep = new Map<string, number>();
-    const byTask = new Map<string, number>();
-    const byWorkflow = new Map<string, number>();
-    const add = (map: Map<string, number>, key: string, count = 1) => map.set(key, (map.get(key) ?? 0) + count);
-    const count = (row: { runId: string; stepId: string; task: string; workflow?: string }, n?: number) => {
-      add(byRun, row.runId, n);
-      add(byStep, `${row.runId}:${row.stepId}`, n);
-      add(byTask, row.task, n);
-      if (row.workflow) add(byWorkflow, row.workflow, n);
-    };
-    inFlight.forEach(group => count(group, group.count));
-
-    const fits = (row: StepRun) =>
-      (byRun.get(row.runId) ?? 0) < options.runWindow &&
-      (row.stepLimit === undefined || (byStep.get(`${row.runId}:${row.stepId}`) ?? 0) < row.stepLimit) &&
-      (options.taskLimits[row.task] === undefined || (byTask.get(row.task) ?? 0) < options.taskLimits[row.task]) &&
-      (row.workflowLimit === undefined || (byWorkflow.get(row.workflow) ?? 0) < row.workflowLimit);
+    // The same check the API uses to say why a row is still pending
+    const admission = new Admission(await store.countInFlight(), options);
+    const fits = (row: StepRun) => admission.blocker(row) === null;
 
     const queues = new Map<string, StepRun[]>();
     for (const row of pending) queues.set(row.runId, [...(queues.get(row.runId) ?? []), row]);
@@ -400,7 +461,7 @@ export class Scheduler {
         const next = rows.findIndex(fits);
         if (next < 0) continue;
         const [row] = rows.splice(next, 1);
-        count(row);
+        admission.admit(row);
         admitted.push(row);
         progressed = true;
       }
@@ -434,8 +495,14 @@ export class Scheduler {
 
   /** Records that a run ended, and reports it */
   private async endRun(runId: string, type: RunEventType, data: Record<string, unknown>): Promise<void> {
-    const ended = await appendRunEvent(this.deps.store, runId, type, data);
+    const { store } = this.deps;
+    const ended = await appendRunEvent(store, runId, type, data);
     (this.deps.telemetry ?? noTelemetry).runEnded({ ...ended, runId });
+    if (!ended.exclusive || type === 'RunSkipped') return;
+    // After the event: if this dies in between, the next run to want the slot finds its holder ended and frees it
+    await store.releaseSlot(ended.exclusive.slot, runId);
+    const next = await store.oldestQueuedRun(ended.exclusive.slot);
+    if (next) void this.advance(next);
   }
 
   /**
@@ -451,6 +518,9 @@ export class Scheduler {
         await store.updateStepRun(row.id, { status: ['RUNNING'] }, { cancelRequested: true });
       } else if (['PENDING', 'QUEUED', 'WAITING'].includes(row.status)) {
         if (await store.updateStepRun(row.id, { status: ['PENDING', 'QUEUED', 'WAITING'] }, { status: 'SKIPPED', reason: SKIP_AFTER_CANCEL })) changed = true;
+      } else if (row.status === 'PAUSED') {
+        // It did start, so it ends as cancelled; whether its effect happened stays unknown
+        if (await store.updateStepRun(row.id, { status: ['PAUSED'] }, { status: 'CANCELLED', pause: null, endedAt: new Date() })) changed = true;
       }
     }
     if (await this.finishFanOuts(mine, items)) changed = true;
@@ -459,7 +529,7 @@ export class Scheduler {
       await store.insertStepRuns(missing.map(({ step }) => newStepRun({ runId: run.id, stepId: step.id, task: step.task, workflow: run.name, status: 'SKIPPED', reason: SKIP_AFTER_CANCEL })));
       changed = true;
     }
-    if (changed || (await this.report(run, steps, mine))) return true;
+    if (changed || (await this.report(run, steps, mine, items))) return true;
     if (rows.every(isFinished)) await this.endRun(run.id, 'RunCancelled', {});
     return false;
   }

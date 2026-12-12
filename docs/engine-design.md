@@ -63,7 +63,12 @@ stateDiagram-v2
     RUNNING --> WAITING: retry backoff, stored wait, or rate limit
     WAITING --> RUNNING: claimed at notBefore
     RUNNING --> QUEUED: handed back during shutdown
-    RUNNING --> RUNNING: lease ran out, another worker claimed it
+    RUNNING --> RUNNING: lease ran out, another worker claimed it (onInterrupted is rerun)
+    RUNNING --> PAUSED: outcome unknown, or failed with onFailure pause
+    PAUSED --> PENDING: an operator reruns it
+    PAUSED --> SUCCEEDED: an operator gives its output
+    PAUSED --> FAILED: an operator marks it failed
+    PAUSED --> CANCELLED: run cancelled
     RUNNING --> CANCELLED: run cancelled
     PENDING --> SKIPPED: earlier failure, or run cancelled
     QUEUED --> SKIPPED
@@ -101,7 +106,7 @@ up to two intervals after the lease.
 
 | What breaks | What happens |
 | --- | --- |
-| Worker dies mid-step | Its renewals stop, the lease runs out, and another worker takes the job. The step runs again, under the same idempotency key |
+| Worker dies mid-step | Its renewals stop, the lease runs out, and another worker takes the job. What it does with it follows the step's `onInterrupted`: run it again under the same idempotency key, pause it, or fail it |
 | Worker stalls and wakes up after being replaced | Its commit fails the fence check, so its result is dropped. It also aborts its task once it sees the lease is gone |
 | Worker dies after commit, before acknowledging | The job comes back, finds the row finished, and is acknowledged |
 | A step keeps killing its worker | After 5 lost deliveries it is dead-lettered instead of looping |
@@ -111,13 +116,177 @@ up to two intervals after the lease.
 | Process dies between queueing a job and marking the row | The next pass queues it again, which changes nothing |
 | The queue loses its jobs (Redis without persistence) | The scheduler re-enqueues active rows every 30 seconds, and a job still there is unaffected |
 | Client repeats a request | An `Idempotency-Key` returns the first run |
-| Worker is deployed | It drains: no new work, a grace period for what is running, then hands the rest straight back |
+| Worker is deployed | It drains: no new work, a grace period for what is running, then hands back what is safe to repeat and pauses or fails the rest, by `onInterrupted` |
+| A step times out, or a write's connection drops | Nobody knows if its effect happened, so it follows `onInterrupted` like a crash does |
 
 What this does not give is exactly-once execution, because nothing can. A step can
 run twice. The engine's part is a key that never changes across retries and
 redeliveries; a side effect is exactly-once only if its receiver uses that key.
 `http.request` and `notify.webhook` send it, `mongo.insert` derives ids from it,
 and `mongo.upsert` is naturally repeatable.
+
+## When the outcome is unknown
+
+A failure comes in two kinds, and the engine handles them differently.
+
+- The task **reported an error**: the request was refused, or the answer was a
+  503. Nothing happened, so trying again is safe. This is what `retry` is for,
+  and `onFailure` says what to do once the tries run out.
+- The step was **interrupted**: it timed out, its worker died or shut down, or
+  a write got no answer. The request may have landed. Fencing only protects the
+  engine's own record, and the idempotency key only helps if the receiver uses
+  it. So repeating is a decision, made by `onInterrupted`.
+
+`onInterrupted` is `rerun`, `pause`, `fail` or `final`. A step's own setting
+wins; otherwise its task answers, and a task that says nothing gets `pause`.
+The built-in tasks answer for themselves: reads, transforms and the MongoDB
+tasks are `rerun`, `http.request` is `rerun` for `GET` and `HEAD` and `pause`
+for writes, and `notify.webhook` is `pause`. A task that cannot tell whether
+its write landed throws `OutcomeUnknownError`, which is routed the same way; a
+connection that was refused never left, so that stays an ordinary error.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as Worker
+    participant R as step_runs
+    participant S as Scheduler
+    participant O as Operator
+
+    W->>R: charge times out: PAUSED, reason outcome_unknown
+    Note over W: The job is acknowledged. A paused step holds no slot and no lease
+    S->>S: StepPaused. Other branches carry on
+    S->>S: nothing else can move: RunPaused
+    O->>R: looks at the target, then acts: PAUSED to PENDING, SUCCEEDED or FAILED
+    S->>S: paused rows changed: RunResumed, and the run carries on
+```
+
+A paused step waits for a person, with no time limit. Each action is one
+conditional update from `PAUSED`, so two operators cannot both act.
+
+| Action | What it does |
+| --- | --- |
+| Rerun | Back to `PENDING` with its tries starting over. The same params keep the idempotency key. Changed params are a different request, so the key gets a version suffix, and the API warns that this can repeat the effect |
+| Mark succeeded | The operator supplies the output, checked against the task's output schema, and later steps read it |
+| Mark failed | The run fails as usual and earlier steps are undone. The step itself is not, since nobody knows what there is to undo |
+
+Changed params apply to that step row only and are literal values checked
+against the task's schema. A `StepResolved` event records the action with the
+old and new values. `final` marks a failure that `POST /runs/:id/retry`
+refuses. When a worker pauses a step it finds abandoned, it takes the fence, so
+the worker that had it cannot commit over an operator's decision.
+
+The scheduler stays the only author of lifecycle events: it derives
+`StepPaused`, `StepResumed`, `RunPaused` and `RunResumed` from the rows. A
+paused run stays on its list, so a crash between an operator's row update and
+anything else costs nothing.
+
+## One run at a time
+
+A workflow's `concurrency` limits steps, not runs, and cron fires on time
+whether or not the last run has finished. Two overlapping `release-watcher`
+runs would both read the stored version, and both notify. Idempotency keys do
+not help, because each run has its own.
+
+`exclusive: { key, onOverlap }` on a definition allows one run at a time per
+workflow name and key. It is opt-in, because only the author knows whether
+overlap is safe.
+
+```mermaid
+stateDiagram-v2
+    [*] --> QUEUED: RunStarted, exclusive
+    QUEUED --> RUNNING: slot taken (RunAdmitted)
+    QUEUED --> QUEUED: slot held, onOverlap queue (RunBlocked)
+    QUEUED --> SKIPPED: slot held, onOverlap skip (RunSkipped)
+    QUEUED --> CANCELLING: cancelled while waiting
+    RUNNING --> [*]: run ends, slot released
+```
+
+The lock is a document in `run_slots` whose `_id` is the slot, so the unique
+index decides who gets in, however many schedulers try. The leader lease is not
+used for this: two schedulers can hold it for a moment, and a lock that is
+sometimes held twice is not a lock.
+
+The API only records the run, with its slot resolved from the input. The
+scheduler takes the slot before it plans any step, so it stays the only author
+of lifecycle events.
+
+| Case | What happens |
+| --- | --- |
+| Slot free | Runs that wait take it oldest first; a `skip` run takes it at once |
+| Slot held, `skip` | The run ends `SKIPPED` with no steps, naming the holder |
+| Slot held, `queue` | The run stays `QUEUED` and records who it waits for, once per holder |
+| Scheduler dies after taking the slot | The next pass finds the run holds it already, and admits it |
+| Scheduler dies after ending a run, before releasing | The next run to want the slot finds its holder ended, and frees it |
+| The holder is paused | It keeps the slot. Runs behind it wait, and show which run blocks them |
+| A failed run is retried | It needs the slot again: `409` if another run holds it, otherwise it queues. A retried run is never skipped, since it has work to keep |
+
+`cancel` as an overlap policy is left out until a workflow needs it, because it
+is the only one that interrupts running work.
+
+## Why a step is not running
+
+"Why is this not running?" is the question an operator asks most, and the
+answer lives in the scheduler's head: a dependency, a limit, a backoff. Storing
+a reason on every pass would be a write per waiting step per tick, and it would
+be stale the moment it was written. So the reason is worked out on read.
+
+`GET /runs/:id` adds `waiting: { code, message, until }` to each step of an
+unfinished run that is not running. It reads the run's rows and one count of
+work in flight, then asks the same `Admission` object the scheduler admits rows
+with which limit, if any, blocks each pending row. Because admission and the
+explanation are one function, they cannot drift apart.
+
+| Row | Code |
+| --- | --- |
+| None yet, a dependency unfinished | `dependency` |
+| None yet, dependencies finished | `scheduler` |
+| `PENDING`, a limit is full | `step_limit`, `workflow_limit`, `task_limit` or `run_window` |
+| `PENDING`, nothing in the way | `scheduler` |
+| `QUEUED` | `no_worker` |
+| `WAITING` | `retry_backoff`, `rate_limit` or `task_wait`, from `waitReason` |
+| `PAUSED` | `paused` |
+| Any, in a `QUEUED` run | `run_blocked` |
+
+The one thing stored is `waitReason`, set by the update that already moves a
+row to `WAITING`, because the three kinds of wait look alike afterwards. A
+`forEach` step sums up its items.
+
+What this does not give: a history of past reasons, or an answer that is still
+true a moment later. `no_worker` cannot tell workers that are busy from workers
+that are gone, since the engine keeps no list of workers.
+
+## Data-flow warnings
+
+A definition is rejected for what is certainly wrong: an expression that does
+not parse, a step read without depending on it, undeclared input. A read of a
+field that does not exist is not in that list, because in JSONata it is not an
+error. It yields nothing, and the workflow runs on with a missing value. So it
+is reported as a warning when the workflow is saved, and never rejected.
+
+The walk that finds which steps an expression reads also collects the plain
+names that follow `steps.<id>.output`. Each path is then walked through the
+output schema of that step's task:
+
+- An object that names its fields and allows no others is closed: a missing
+  field is a warning that lists the fields it has.
+- A string, number, boolean or null has no fields, so reading one warns.
+- An array is looked through to its items, as a JSONata path maps over it.
+  That also makes a `forEach` step, whose output is a list, need no special
+  case.
+- A union warns only when no branch can hold the field.
+- Anything else is open, and the walk stops without a word: no schema, an
+  object with no named fields or with extra ones allowed, `$ref`, `allOf`.
+
+The path stops at the first step that is not a plain name, such as a function
+or a wildcard, since the shape past it is not known. Filters and indexes keep
+the shape, so the walk goes through them.
+
+What this does not do: check that a value's type fits the param it goes into,
+or work out the output of `transform` from its expression. Both need type
+inference over JSONata, which is a much larger job than following names. A
+check that guesses would warn about correct workflows, and a warning people
+learn to ignore is worse than none.
 
 ## Failure and rollback
 

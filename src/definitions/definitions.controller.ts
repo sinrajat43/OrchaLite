@@ -13,12 +13,13 @@ export class DefinitionsController {
   ) {}
 
   /**
-   * Validates a definition and stores it as the next version of its name
+   * Validates a definition and stores it as the next version of its name.
+   * Warnings come back with it; they never stop a save.
    */
   @Post()
-  save(@Body() definition: WorkflowDefinitionDto): Promise<{ name: string; version: number; created: boolean }> {
-    this.workflows.validate(definition);
-    return this.store.save(definition);
+  async save(@Body() definition: WorkflowDefinitionDto): Promise<{ name: string; version: number; created: boolean; warnings: string[] }> {
+    const warnings = this.workflows.validate(definition);
+    return { ...(await this.store.save(definition)), warnings };
   }
 
   @Get()

@@ -59,7 +59,7 @@ describe('Worker', () => {
   });
 
   it('aborts a task whose lease is lost, leaving the job for the next delivery', async () => {
-    await seed();
+    await seed(definition({ onInterrupted: 'rerun' }));
     jest.spyOn(queue, 'extend').mockResolvedValueOnce(false);
     const signals: AbortSignal[] = [];
     start(
@@ -93,7 +93,7 @@ describe('Worker', () => {
   });
 
   it('hands a step straight back when draining outlasts the grace period', async () => {
-    await seed();
+    await seed(definition({ onInterrupted: 'rerun' }));
     let started: () => void;
     const hasStarted = new Promise<void>(resolve => (started = resolve));
     let seen: AbortSignal;
@@ -149,7 +149,7 @@ describe('Worker', () => {
   });
 
   it('leaves the job for its lease to run out when the database fails mid-step', async () => {
-    await seed();
+    await seed(definition({ onInterrupted: 'rerun' }));
     const read = jest.spyOn(store, 'getRun').mockRejectedValueOnce(new Error('database down'));
     start(fakeTask(async () => 'done'), { leaseMs: 60 });
 

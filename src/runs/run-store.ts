@@ -57,6 +57,20 @@ export interface RunStore {
   markEventsPublished(events: RunEvent[]): Promise<void>;
   /** Newest first, without outputs */
   listDeadLetters(limit: number): Promise<StepRun[]>;
+  /** PAUSED rows, of one run or of every run, longest paused first, without outputs */
+  listPausedSteps(limit: number, runId?: string): Promise<StepRun[]>;
+  countPausedSteps(): Promise<number>;
+  /** The run holding a slot, if any */
+  getSlotHolder(slot: string): Promise<string | null>;
+  /**
+   * Takes a slot for a run if nobody holds it, atomically
+   * @returns the run now holding it: this one, or the one that was there first
+   */
+  takeSlot(slot: string, runId: string): Promise<string>;
+  /** Frees a slot, only if that run holds it */
+  releaseSlot(slot: string, runId: string): Promise<void>;
+  /** The longest-waiting QUEUED run for a slot */
+  oldestQueuedRun(slot: string): Promise<string | null>;
   /**
    * Claims an idempotency key for a run, atomically
    * @returns the request now holding the key: this one, or an earlier one to reuse
