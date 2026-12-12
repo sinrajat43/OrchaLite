@@ -100,8 +100,8 @@ part by hand and understanding why those tools are designed the way they are.
 
 ## Where the project is today
 
-As of 2026-12-12, phases A and B are done and merged, and phase C is built
-(C1 to C4, on branches not yet merged). See [engine-design.md](engine-design.md) for how the
+As of 2026-12-12, phases A, B and C are done and merged, which completes
+horizon 1. See [engine-design.md](engine-design.md) for how the
 durable engine works.
 
 - Workflows are JSON definitions with declared `input`, `{{ }}` JSONata
