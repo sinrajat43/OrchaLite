@@ -47,11 +47,12 @@ export class WorkflowService {
   ) {}
 
   /**
+   * @returns Warnings: things that look wrong but do not stop the definition from being saved
    * @throws BadRequestException listing every problem with the definition
    */
-  validate(definition: WorkflowDefinition): void {
+  validate(definition: WorkflowDefinition): string[] {
     try {
-      validateWorkflow(definition, this.tasks);
+      return validateWorkflow(definition, this.tasks).warnings;
     } catch (error) {
       throw toHttpError(error);
     }

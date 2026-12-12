@@ -256,6 +256,38 @@ What this does not give: a history of past reasons, or an answer that is still
 true a moment later. `no_worker` cannot tell workers that are busy from workers
 that are gone, since the engine keeps no list of workers.
 
+## Data-flow warnings
+
+A definition is rejected for what is certainly wrong: an expression that does
+not parse, a step read without depending on it, undeclared input. A read of a
+field that does not exist is not in that list, because in JSONata it is not an
+error. It yields nothing, and the workflow runs on with a missing value. So it
+is reported as a warning when the workflow is saved, and never rejected.
+
+The walk that finds which steps an expression reads also collects the plain
+names that follow `steps.<id>.output`. Each path is then walked through the
+output schema of that step's task:
+
+- An object that names its fields and allows no others is closed: a missing
+  field is a warning that lists the fields it has.
+- A string, number, boolean or null has no fields, so reading one warns.
+- An array is looked through to its items, as a JSONata path maps over it.
+  That also makes a `forEach` step, whose output is a list, need no special
+  case.
+- A union warns only when no branch can hold the field.
+- Anything else is open, and the walk stops without a word: no schema, an
+  object with no named fields or with extra ones allowed, `$ref`, `allOf`.
+
+The path stops at the first step that is not a plain name, such as a function
+or a wildcard, since the shape past it is not known. Filters and indexes keep
+the shape, so the walk goes through them.
+
+What this does not do: check that a value's type fits the param it goes into,
+or work out the output of `transform` from its expression. Both need type
+inference over JSONata, which is a much larger job than following names. A
+check that guesses would warn about correct workflows, and a warning people
+learn to ignore is worse than none.
+
 ## Failure and rollback
 
 ```mermaid

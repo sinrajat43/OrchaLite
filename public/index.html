@@ -1127,9 +1127,13 @@ async function saveWorkflow() {
   if (parsed.blocking || !parsed.workflow) return;
   const { ok, status, body } = await api('POST', '/workflows', parsed.workflow);
   if (ok) {
-    $('runHint').textContent = body.created
+    const saved = body.created
       ? `Saved ${body.name} as version ${body.version}.`
       : `Unchanged: ${body.name} is already version ${body.version}.`;
+    const warnings = body.warnings ?? [];
+    $('runHint').textContent = warnings.length
+      ? `${saved} ${warnings.length === 1 ? 'Warning' : `${warnings.length} warnings`}: ${warnings.join('; ')}`
+      : saved;
     loadStored();
   } else {
     renderFailure(status, body, 0);

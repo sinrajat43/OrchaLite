@@ -190,6 +190,8 @@ export interface References {
   steps: Set<string>;
   /** Input names read through input.<name> */
   inputs: Set<string>;
+  /** Fields read by name from a step's output, e.g. steps.fetch.output.body.id gives ["body", "id"] */
+  outputs: Array<{ step: string; fields: string[] }>;
   issues: string[];
 }
 
@@ -204,7 +206,7 @@ const RELATIVE_KEYS = new Set(['stages', 'predicate', 'group', 'terms', 'body'])
  * @param rootNames - names allowed at the root besides input and steps
  */
 export function findReferences(expr: jsonata.Expression, path: string, rootNames: string[] = []): References {
-  const refs: References = { steps: new Set(), inputs: new Set(), issues: [] };
+  const refs: References = { steps: new Set(), inputs: new Set(), outputs: [], issues: [] };
   const allowed = ['input', 'steps', ...rootNames];
 
   const checkRoot = (steps: any[]) => {
@@ -219,6 +221,16 @@ export function findReferences(expr: jsonata.Expression, path: string, rootNames
         refs.issues.push(`${path}: reference a step by its id, as in steps.<id>.output`);
       } else {
         refs.steps.add(second.value);
+        const [, , third, ...rest] = steps;
+        if (third?.type === 'name' && third.value === 'output' && !second.stages) {
+          // Follow plain names only; past anything else the shape is not known
+          const fields: string[] = [];
+          for (const step of rest) {
+            if (step.type !== 'name') break;
+            fields.push(step.value);
+          }
+          if (fields.length > 0) refs.outputs.push({ step: second.value, fields });
+        }
       }
     } else if (first.value === 'input') {
       if (second?.type === 'name') refs.inputs.add(second.value);

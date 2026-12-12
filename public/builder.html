@@ -218,6 +218,7 @@
   .issues:empty { display: none; }
   .issue { color: var(--bad); font-size: 12.5px; padding: 2px 0; overflow-wrap: anywhere; }
   .issue button { font-size: 12.5px; }
+  .issue.warning { color: var(--warn, #b7791f); }
 
   .field { margin-top: 10px; }
   .field label { display: flex; gap: 6px; align-items: baseline; font-weight: 600; font-size: 13px; margin-bottom: 3px; }
@@ -489,6 +490,7 @@ const state = {
   stepResults: {},    // step id -> 'ok' | 'failed', from the last run
   rightTab: 'inspect',
   serverIssues: [],   // problems the server reported on the last save, until the next edit
+  serverWarnings: [], // warnings the last save came back with, until the next edit
   lastField: null,    // last focused param field, for inserting references
 };
 
@@ -595,6 +597,7 @@ function openPlan(plan) {
   state.selection = null;
   state.stepResults = {};
   state.serverIssues = [];
+  state.serverWarnings = [];
   state.dirty = false;
   if (steps().some(s => !plan.layout[s.id])) autoLayout(false);
   prefs.set('lastPlan', plan.key);
@@ -627,8 +630,9 @@ function confirmDiscard() {
 let draftTimer;
 function markDirty() {
   state.dirty = true;
-  if (state.serverIssues.length) {
+  if (state.serverIssues.length || state.serverWarnings.length) {
     state.serverIssues = [];
+    state.serverWarnings = [];
     renderIssues();
   }
   // Drafts exist only in this browser, so keep them saved as they change
@@ -671,13 +675,17 @@ async function savePlan() {
   saveEditorMeta();
   prefs.set('lastPlan', state.plan.key);
   state.dirty = false;
+  state.serverWarnings = r.body.warnings ?? [];
   await server.refresh();
   renderHeader();
   renderPlans();
+  renderIssues();
   if (state.rightTab === 'inspect' && !state.selection) renderInspector();
-  toast(r.body.created
+  const saved = r.body.created
     ? `Saved "${definition.name}" as version ${r.body.version}`
-    : `No changes: "${definition.name}" is already version ${r.body.version}`);
+    : `No changes: "${definition.name}" is already version ${r.body.version}`;
+  const count = state.serverWarnings.length;
+  toast(count ? `${saved}, with ${count} warning${count === 1 ? '' : 's'} (listed below the canvas)` : saved);
 }
 
 function uniqueName(base) {
@@ -1210,9 +1218,13 @@ function select(selection) {
 // ===========================================================================
 
 function renderIssues() {
-  const issues = [...checkPlan(), ...state.serverIssues.map(text => ({ text: `Server: ${text}` }))];
+  const issues = [
+    ...checkPlan(),
+    ...state.serverIssues.map(text => ({ text: `Server: ${text}` })),
+    ...state.serverWarnings.map(text => ({ text: `Warning: ${text}`, warning: true })),
+  ];
   $('issues').replaceChildren(...issues.map(issue => {
-    const row = el('div', { className: 'issue' });
+    const row = el('div', { className: issue.warning ? 'issue warning' : 'issue' });
     if (issue.stepId && stepById(issue.stepId)) {
       const link = el('button', { type: 'button', className: 'link', textContent: issue.text });
       link.addEventListener('click', () => select({ kind: 'step', id: issue.stepId }));

@@ -1,5 +1,6 @@
 import { ValidateFunction } from 'ajv';
 import { compileTemplate, findReferences, resolveTemplate, Template } from '../expressions/template';
+import { checkOutputPath } from './data-flow';
 import { ajv, formatSchemaErrors, validatorFor } from './schema-validator';
 import { DEFAULT_INTERRUPT_POLICY, FAILURE_POLICIES, FailurePolicy, INTERRUPT_POLICIES, InterruptPolicy, Task } from '../tasks/task.interface';
 import { TaskLookup } from './task-registry.service';
@@ -94,6 +95,8 @@ export interface CompiledWorkflow {
   validateInput: ValidateFunction;
   /** Set when the definition is exclusive and names a key */
   exclusiveKey?: Template;
+  /** Things that look wrong but do not stop the definition from being saved or run */
+  warnings: string[];
 }
 
 const validateRetry = validatorFor({
@@ -233,6 +236,7 @@ function checkParams(task: Task, raw: Record<string, unknown>, expressionPointer
  */
 export function validateWorkflow(definition: WorkflowDefinition, tasks: TaskLookup): CompiledWorkflow {
   const issues: string[] = [];
+  const warnings: string[] = [];
   const steps = definition.steps;
   const byId = new Map(steps.map(step => [step.id, step]));
 
@@ -321,6 +325,13 @@ export function validateWorkflow(definition: WorkflowDefinition, tasks: TaskLook
       for (const name of refs.inputs) {
         if (!declaredInputs.has(name)) issues.push(`${where} ${path} references undeclared input "${name}"`);
       }
+      for (const read of refs.outputs) {
+        const source = byId.get(read.step);
+        const sourceTask = source && tasks.get(source.task);
+        if (!sourceTask) continue;
+        const warning = checkOutputPath(read.step, source.task, sourceTask.outputSchema, read.fields);
+        if (warning && !warnings.includes(`${where} ${path} ${warning}`)) warnings.push(`${where} ${path} ${warning}`);
+      }
     }
 
     return { step, params: params.template, when: control[0]?.template, forEach: control[1]?.template, upstream, compensate, onInterrupted, onFailure: step.onFailure ?? 'fail' };
@@ -331,7 +342,7 @@ export function validateWorkflow(definition: WorkflowDefinition, tasks: TaskLook
   if (issues.length > 0) {
     throw new WorkflowDefinitionError(issues);
   }
-  return { definition, steps: compiled, validateInput, ...(exclusiveKey ? { exclusiveKey } : {}) };
+  return { definition, steps: compiled, validateInput, ...(exclusiveKey ? { exclusiveKey } : {}), warnings };
 }
 
 /** The key is worked out when a run is accepted, before any step exists, so it can only read input */

@@ -100,8 +100,8 @@ part by hand and understanding why those tools are designed the way they are.
 
 ## Where the project is today
 
-As of 2026-12-12, phases A and B are done and merged, and phase C is under way
-(C1 to C3 done). See [engine-design.md](engine-design.md) for how the
+As of 2026-12-12, phases A and B are done and merged, and phase C is built
+(C1 to C4, on branches not yet merged). See [engine-design.md](engine-design.md) for how the
 durable engine works.
 
 - Workflows are JSON definitions with declared `input`, `{{ }}` JSONata
@@ -328,7 +328,7 @@ before horizon 2, so that horizon 2 ports a finished state machine.
   - Teaches: making a scheduler's decisions observable without storing them.
   - Done when: every unfinished step of a run says what it is waiting for.
 
-- [ ] **C4. Data-flow warnings at save time**
+- [x] **C4. Data-flow warnings at save time** (done 2026-12-12)
   - Build: check that `steps.<id>.output...` paths exist where the task's
     output schema names its fields. Warnings only.
   - Teaches: static checks over schemas, and where they have to stop.
@@ -465,4 +465,6 @@ Several of these come back in later horizons, noted on each item.
 | 2026-12-12 | Why a step is waiting is worked out on read, from the rows and one count of work in flight; only a `WAITING` row's reason is stored | A stored reason costs a write per waiting step per pass and is stale at once. The cost moves to the reader, and there is no history of past reasons |
 | 2026-12-12 | The limit check moved out of the scheduler into `Admission`, which both admission and `GET /runs/:id` use | One function decides and explains, so the explanation cannot say something the scheduler would not do |
 | 2026-12-12 | A `scheduler` code was added to the agreed list, for a step with nothing in its way but the next pass | Without it such a step would have no answer, or a wrong one, for as long as a pass takes |
+| 2026-12-12 | Data-flow problems are warnings on save, never rejections, and are not repeated when a run starts | Reading a missing field is not an error in JSONata, and the check cannot be sure for every schema. Rejecting would block workflows that run fine |
+| 2026-12-12 | The check follows plain names only and treats any schema it does not fully understand as open | A wrong warning costs more trust than a missed one. No type-fit check and no inference for `transform`: both need type inference over JSONata |
 | 2026-12-12 | Run summaries are stored with `minimize: false` | Mongoose dropped empty objects from the stored definition, so a step with `"payload": {}` lost a required param and its run failed. Found while testing C3; in phase B since the summary held the definition |

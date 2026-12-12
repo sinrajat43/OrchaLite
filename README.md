@@ -103,6 +103,12 @@ A definition is checked before any step runs. Expressions must parse, may only
 read steps the step depends on (directly or indirectly), and may only read
 declared input.
 
+Saving a workflow also returns `warnings` for reads that cannot work: a path
+such as `steps.fetch.output.statusCode` when `http.request` has no such field.
+A warning never stops a save or a run. The check only covers plain paths into
+outputs whose fields the task names, so it says nothing about `transform`,
+`mongo.findOne`, a response `body`, or a path that goes through a function.
+
 ### Control flow
 
 ```json
@@ -309,7 +315,7 @@ refused with `409` while another run holds it.
 
 | Endpoint | Does |
 | --- | --- |
-| `POST /workflows` | Validates a definition and stores it as the next version of its `name`; resubmitting the latest unchanged returns that version (`created: false`) |
+| `POST /workflows` | Validates a definition and stores it as the next version of its `name`; resubmitting the latest unchanged returns that version (`created: false`). The response lists `warnings` about output fields a step reads that its upstream task does not produce |
 | `GET /workflows` | Each name with its latest version and version count |
 | `GET /workflows/:name` | The latest version |
 | `GET /workflows/:name/versions`, `GET /workflows/:name/versions/:version` | History, and one version |

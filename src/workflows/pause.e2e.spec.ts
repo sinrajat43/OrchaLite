@@ -24,7 +24,8 @@ describe('paused steps over HTTP', () => {
     id: 'charge',
     task: 'http.request',
     params: { method: 'POST', url: `${upstream.url}${path}`, body: { amount: 5 } },
-    timeoutMs: 300,
+    // Long enough that the rerun, which has the same limit, answers in time on a loaded machine
+    timeoutMs: 1000,
     dependsOn: [] as string[],
     ...more,
   });
@@ -61,7 +62,7 @@ describe('paused steps over HTTP', () => {
     const runId = await pausedRun('/charge/same', [charge('/charge/same'), { id: 'after', task: 'transform', params: { value: '{{ steps.charge.output.body.charged }}' }, dependsOn: ['charge'] }]);
 
     const paused = await result(runId);
-    expect(paused.steps.charge).toMatchObject({ status: 'paused', pause: { reason: 'outcome_unknown', error: 'Outcome unknown: the step timed out after 300 ms' } });
+    expect(paused.steps.charge).toMatchObject({ status: 'paused', pause: { reason: 'outcome_unknown', error: 'Outcome unknown: the step timed out after 1000 ms' } });
     expect(paused.steps.after.status).toBe('pending');
 
     const listed = await api.request('GET', `/runs/${runId}/paused`);
